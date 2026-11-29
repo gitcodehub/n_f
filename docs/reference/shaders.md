@@ -584,6 +584,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the reader (`raw_shaders`) takes them. Both neighbours can pass the header and length checks, so it takes only a code area the code builds the address of, the nearest one to the control section's.
 - **Found on:** [Advance Wars 1+2: Re-Boot Camp](../../dm/games/0100300012F2A000/README.md) (Unity 2020.2 with Bink 2's Unity plugin). Of 25 `main`s on hand no other has such control sections.
 
+### Control-first shader descriptors in main
+
+- **Symptom:** The shader split prints `[RED] main control section @…: no code area` and the extracted compute shader `c5ff159bbb4de612` fails in `Decoder.FillBlock` with `IndexOutOfRangeException`.
+- **Cause:** The 0x28-byte descriptor stores relocated pointers to the control section and headed code area, followed by a zero u64 and the control and code lengths as u64s. The older descriptor reader expected the code pointer before the control pointer. For the control at `main+0x2680978`, adjacency took nearby shifted bytes at `main+0x2680778`. The descriptor at `main+0x3007108` points to the correct code at `main+0x2669d74`.
+- **Fix:** `raw_shaders` follows the two relocations when the code has a shader header and both descriptor lengths agree with the control section. The reader checks that the code fits and matches its stage before exporting it.
+- **Found on:** [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md) 1.0.2. The reader corrects one compute record and recovers 14 skipped records. The before-and-after comparison returned identical records and diagnostics on 33 other local module images.
+- **Check:** `test_split_adjacent.py` exercises the relocated descriptor with a plausible neighbouring compute stream and verifies that a descriptor with a mismatched length leaves the adjacency fallback in effect.
+
 ### SNVN program records in Retro Studios' RFRM forms
 
 - **Symptom:** the provisional split finds only `main`'s 294 GLSLC outputs; the 3D scene and the title logo are magenta, with `[RED] shader … is not in the shader map` lines; or the NSP script stops at the shader split with `ADIR of 13 entries in 0x30c bytes, neither 36 nor 52 bytes each` for every pack and `the shader split found no shaders in main or the RomFS` (Metroid Prime 4: Beyond); or `[RED] the split shader tables differ from game profile 0100C1F0051B6000's` on supported Tropical Freeze 1.0.2 after the reader began accepting previously skipped records.
@@ -969,7 +977,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** shader extraction prints `[RED] /…/launcher.pkdswitch: member 90 (bd7144e6) is no zlib stream: Error -5 while decompressing data: incomplete or truncated stream (its shaders are left out)`, and none of the pack's shaders reach the map (leaving the game black with audio and missing runtime shader keys).
 - **Cause:** in Double Eleven's `.pkiswitch` version 3 index, `stored == 0` marks an uncompressed member whose `size` raw bytes sit in `.pkdswitch` at `offset` (member 90: `size = 8`, `stored = 0`, `off = 0x885b87`, followed by member 91 at `0x885b8f`, so `off[91] - off[90] == 8 == size[90]`, with no `stored == size > 0` entries in the 158-member archive). `d11_pack_shaders` treated every `stored != size` entry as a zlib stream, so it fed 0 bytes to `zlib.decompress`; its `red()` exit made `scan_file` drop the whole pack, including the members before 90.
 - **Fix:** `d11_pack_shaders` treats `stored == 0` as `size` raw bytes at `offset`, validates that each raw member's span `[off, off + size)` fits within `.pkdswitch` and does not overlap another non-identical member, inflates only when `stored > 0` and `stored != size`, and scans every member's bytes for shaders. `dm/gfx/tests/test_d11_pack.py` covers compressed, raw (`stored == 0`), plain (`stored == size`), trailing/empty/deduplicated/unsorted entries, `scan_file` preservation, overlapping/truncated raw layouts, and damaged zlib streams.
-- **Found on:** LEGO Harry Potter Collection (`010052A00B5D2000`, no profile; [issue #3382](https://github.com/seedds/nxnative/issues/3382)): metadata and scan verification by the reporter confirmed `off[91] - off[90] == 8` and recovered all four missing runtime shader keys (`0b8fec26b00893ce`, `60bfa7e1d7b49ea9`, `f347c67ac94ac096`, `b856359ce5d39dbe`) in members 68, 69, 77, and 78 with zero scan errors; repacked Mac retest on M3 Pro confirmed all four launcher shaders and opening-screen rendering.
+- **Found on:** [LEGO Harry Potter Collection](../../dm/games/010052A00B5D2000/README.md) ([issue #3382](https://github.com/seedds/nxnative/issues/3382)). Metadata and scan verification by the reporter confirmed `off[91] - off[90] == 8` and recovered all four missing runtime shader keys (`0b8fec26b00893ce`, `60bfa7e1d7b49ea9`, `f347c67ac94ac096`, `b856359ce5d39dbe`) in members 68, 69, 77, and 78 with zero scan errors. The repacked Mac retest on an M3 Pro confirmed all four launcher shaders and opening-screen rendering.
 
 ### REDengine 3 shader caches
 
@@ -1702,7 +1710,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** NVN2 compute places texture handles in a per-shader c0 layout. Fixed reads already pass through `AMapC0` into the canonical c2 driver tables, but an indexed LDC keeps its native bank and byte offset. `BindlessToArray` turned that read into an array of a game's uniform-buffer handles instead; native c0 has no such uniform slot.
 - **Fix:** when the texture-array pass finds an indexed native compute c0 sampled-texture handle, it uses the control section's existing `QueryAmpereComputeC0Layout` metadata to map the recovered index into the canonical c2 combined or separate-texture table. A fixed separate sampler keeps its own c2 word. Reflection and replay then use their existing driver-table array path. Storage images, other constant-buffer banks and shaders without an NVN2 compute layout retain their previous lowering.
 - **Check:** `test_dmsh_nvn2_buffers.py` covers indexed combined handles and separate textures ORed with a fixed sampler; both declare c2 resources and retain no c0 read. The before/after shader-source comparison and rendered result are in the game's note.
-- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md).
+- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md); also resolves `3032440e5027bbe5` (`cp_t2d_cb0_0`, `shader/audience/audience_compute`) in [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md) ([issue #1246](https://github.com/seedds/nxnative/issues/1246)).
 
 ### Threadgroup stores in warp-synchronous code
 
@@ -1809,6 +1817,30 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ResourceManager.TryGetComputeUniformSlot` recovers the uniform slot from the storage binding's descriptor origin. `BindlessElimination.UniformHandleWord` resolves a fixed word in a representable game-uniform slot to the existing constant-buffer binding metadata, retaining both words of an ORed handle. It changes no ordinary load. Other stages, unrelated storage descriptors, reserved slots and dynamic word offsets keep their existing paths. This is bound to the NVN compute driver layout, with no game/build gate or pool-array workaround.
 - **Found on:** [Sid Meier's Civilization VI](../../dm/games/010044500C182000/README.md#rendering-and-shaders): all 382 deleted accesses in four compute shaders restored. Their later gameplay use has not been exercised.
 - **Check:** `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py`; synthetic Maxwell checks both handle orders and descriptor/offset boundaries, and executes a translated fetch on Metal. `t_tbuf_handle` checks production binding of both uniform words.
+
+### Buffer-texture handles spilled to thread-local memory
+
+- **Symptom:** `Failed to find handle source for bindless access of type "textureBuffer".` The build counts the deleted fetches, which return zero.
+- **Cause:** the shader ORs two descriptor words from `c[2]` and spills the handle through one or more thread-local memory words. A reload obscures the handle's constant-buffer origin before bindless lowering. The compiler can reuse the same local word for unrelated values elsewhere in the shader.
+- **Fix:** `BindlessLocalMemory` walks back from a fixed-word reload to the stores that reach it, following predecessor blocks and earlier reloads. It restores the original descriptor words at the buffer fetch when every path supplies the same handle. Conflicting stores, unknown aliasing, calls and paths without a store leave the handle unresolved. Other uses of the same reload keep the original memory operation.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `dotnet run --project dm/gfx/tests/bindless_local_memory` exercises spill chains and joins, including an aliasing store, a call, a different handle and an uninitialized path. `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py` executes a translated two-spill fetch on Metal.
+
+### Embedded shader constants treated as storage-buffer addresses
+
+- **Symptom:** `reflection conversion failed: B binding cp_s4 has no resolved slot number` for a compute shader. Its reflection identifies `c[1]` as the base of a storage buffer.
+- **Cause:** the storage address analysis accepted any aligned constant-buffer word. Embedded `c[1]` holds shader literals. The shader added a literal to an integer hash and spilled the result into local memory. A later pointer reload from a reused slot inherited the false address.
+- **Fix:** `GlobalToStorage` rules out the embedded constant bank as a storage-buffer base. Addresses that still have no recognized buffer go through the existing GPU memory pool lookup with the original address, including individual paths of a merged address.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_storage_offset.py` checks a reload from a spill containing arithmetic with an embedded literal.
+
+### Zero-gradient cube comparisons between SAM and RAM
+
+- **Symptom:** a cube shadow comparison can return zero when lane zero of the quad is inactive. The translated shader shuffles the sample result from that lane. The build reported unimplemented `SAM` and `RAM` instructions.
+- **Cause:** the Maxwell compiler brackets the synthetic sampling quad with `SAM` and `RAM`. In a cube comparison with zero gradients, the coordinate adjustment adds zero in every lane. Metal runs only the participating lanes, so shuffling the result from inactive lane zero can lose the comparison.
+- **Fix:** `SampleMask` matches a zero-gradient cube comparison in the bracketed region and samples at explicit LOD zero. When there is a result shuffle, it proves the coordinates, handle and comparison reference agree within the quad before replacing that shuffle with the local result. It diagnoses unrecognized regions, including nonzero gradients.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_cube_compare_gradient.py` checks both a zero-gradient sequence and a nonzero-gradient sequence outside the lowering's scope.
 
 ### A store only a dispatch's first invocation makes
 
@@ -3097,7 +3129,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** `[RED] depth mode changed after N vertex shaders were loaded: they keep the old convention` logged twice when a multi-NRO collection transitions from its launcher to a game (first at `nvnDeviceInitialize`, then immediately at `nvnDeviceSetDepthMode`).
 - **Cause:** `nvnDeviceInitialize` (`dm/gfx/nvn/hle_nvn.c`) reset NVN's default depth mode by calling `mtl_set_depth_zero(0)` while `g_vs_loaded` still held the previous finalized device's vertex-shader count, so resetting to GL and then restoring `near=0` both fired `[RED]`. In addition, `g_shcache` keyed cached `NvShader` objects solely by shader key without the depth convention, so a second device using the other depth mode could receive a cached vertex, domain, or mesh shader compiled for the wrong depth entry point.
 - **Fix:** `nvnDeviceInitialize` calls `mtl_device_reset_depth()` (`dm/gfx/nvn/nvn_mtl.m`), which advances a per-device generation (`g_depth_dev_gen`), resets `g_vs_loaded` to zero, and resets `g_depth_zero` to `0` without `[RED]`. Depth-dependent stages (vertex, domain, mesh, and vertex layer variants) are cached per depth convention (`#z` / `#lz` when `near=0`) across `shader_get`, `shader_get_layer`, `warm_shader`, `shader_prefetch_rest`, and `mtl_prog_prefetch`; cache hits still count toward the current device's `g_vs_loaded`, while stale-generation async loads do not, so a genuine mid-device `nvnDeviceSetDepthMode` change still logs `[RED]`.
-- **Found on:** LEGO Harry Potter Collection (`010052A00B5D2000`, no profile; [issue #3084](https://github.com/seedds/nxnative/issues/3084) runtime log and [issue #3382](https://github.com/seedds/nxnative/issues/3382) gameplay retest): launcher (`nro2`) loaded vertex shaders under `near=0`, finalized its device, and `nro0` (`libharry2.nro`) re-initialized NVN and set `near=0`, triggering two `[RED] depth mode changed after 518 vertex shaders were loaded` lines.
+- **Found on:** [LEGO Harry Potter Collection](../../dm/games/010052A00B5D2000/README.md) ([issue #3084](https://github.com/seedds/nxnative/issues/3084) runtime log and [issue #3382](https://github.com/seedds/nxnative/issues/3382) gameplay retest). The launcher (`nro2`) loaded vertex shaders under `near=0` and finalized its device. Years 5–7 (`nro0`) re-initialized NVN and set `near=0`, triggering two `[RED] depth mode changed after 518 vertex shaders were loaded` lines.
 - **Check:** `dm/gfx/tests/t_depth_mode.m` exercises real Metal shader fixtures across `nvnDeviceInitialize` / `nvnDeviceSetDepthMode` / `nvnDeviceFinalize` transitions (same-mode reuse, stale-generation async load, cross-mode cache isolation for vertex/layer/mesh stages, and genuine mid-device change warnings).
 
 ### Offline pipeline archive made for another major version
