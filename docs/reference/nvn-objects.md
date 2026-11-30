@@ -837,6 +837,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** `linear_fit` and `tex_desc` share the 2D size check (16,384 on older supported GPUs, 32,768 from Apple10). An oversized linear texture falls through to the descriptor check and its red line. `t_linear_readback` checks that a buffer view at the device limit succeeds and that one pixel past either dimension is refused.
 - **Found on:** Nintendo Switch Sports 1.5.0 has a 1024×32768 R8 linear glyph cache ([PR #2908](https://github.com/seedds/nxnative/pull/2908)). An M4 Pro on macOS 27.2.1 reproduced the Metal assertion with a buffer view 16,385 rows high.
 
+### Linear textures whose rows overlap
+
+- **Symptom:** Metal aborts while making a buffer-backed texture with `Linear texture: bytesPerRow (3840) must be greater or equal to (5120) bytes`.
+- **Cause:** the game's 1280×720 RGBA8 descriptor puts the next row 3,840 bytes after the start of the current one. The offset and pitch both pass the alignment test, so `linear_fit` offered Metal a view even though each row requires 5,120 bytes.
+- **Fix:** route a pitch shorter than the texel row through the existing linear upload path. Upload and `ReadTexels` keep the guest row starts and bound each read by the texture's storage. Bytes beyond the end of that storage read as zero.
+- **Check:** `t_linear_readback` verifies three overlapping rows through both `ReadTexels` and Metal readback, with a canary after the declared storage.
+- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md).
+
 ### Textures written with `nvnTextureWriteTexels`
 
 - **Symptom:** video frames, or a game's built-in default textures, are all zero.
@@ -1197,6 +1205,14 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** the game returns CPU staging blocks to its resource thread immediately after recording the uploads. The host queues the address and reads it later, when encoding or running the blit. A trace of Catherine's 512×512 BC1 effects texture found the correct bytes at recording and submission, and replacement bytes at encoding about a second later. Starting a new segment after a copy could only help after replay reached the copy.
 - **Fix:** for a verified CPU upload call site, the recording owns the source bytes, along with its strides and texture description. The queued command uses them to fill the Metal staging arena before running the ordered blit. The build ID and return address identify the CPU upload routine because NVN also supports buffer-to-texture copies whose source is written by the GPU.
 - **Found on:** [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md#rendering).
+
+### Unaligned buffer-to-texture and texture-to-buffer copies
+
+- **Symptom:** uploaded compressed or uncompressed textures render distorted, striped or blocky, and Metal readback matches the source bytes shifted backwards by 1–2 bytes; `MTL_DEBUG_LAYER=1` aborts with `sourceOffset (...) must be a multiple of ... bytes` or rejects misaligned row/image strides.
+- **Cause:** NVN's linear buffer copy engine accepts arbitrary byte offsets and strides, whereas Metal requires `sourceOffset` / `destinationOffset`, `BytesPerRow` and (for multi-slice or 3D copies) `BytesPerImage` to be multiples of the texture's pixel or compressed-block byte size (`align`: 2, 4, 8 or 16 bytes). On Apple Silicon without API validation, Metal silently truncates misaligned offsets and strides (shifting `+1`/`+2` offsets back by 1–2 bytes and truncating non-block-multiple row strides such as 132 for BC1 or 264 for BC3).
+- **Fix:** general (`host`-bound) in `copy_b2t` and `copy_t2b` (`nvn_mtl.m`): `copy_buf_align` derives the Metal pixel/block byte alignment, and single-slice copies pass `0` for `BytesPerImage`. Aligned copies keep the direct zero-copy path unchanged. When `mo`, `row` or (for `nz > 1`) `img` is not a multiple of `align`, the host stages the transfer through a 256-byte-aligned frame-arena slot using GPU buffer-to-buffer copies (`enc_b_copy_buffer`, which supports 1-byte alignment on Apple Silicon and preserves GPU command order for GPU-written sources). Staging runs before `gsb_store_buf` and `rb_swap_gpu` in `copy_b2t` and after `rb_swap_gpu` in `copy_t2b`, preserving uncopied row-padding bytes on strided readbacks.
+- **Found on:** A Hat in Time 1.0.4 (`010056E00853A000`, [issue #3514](https://github.com/seedds/nxnative/issues/3514)): uploads a 256×256 BC1 Unreal logo from `+2 mod 8`, distorting the splash logos, character face and ship textures; reproduced and verified across compressed and uncompressed formats on M4 Pro.
+- **Check:** `make -C dm/gfx/tests GAME=010015100B514000 check_t_compressed_copy` under `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1` and `DM_NVN_ENC_THREAD=0/1` covers BC1 `+2`/`+4` (with `gsb_store_buf` storage mirroring and `copy_t2b`), GPU-ordered BC3 `+8`, misaligned BC1 row and 2D-array image strides, misaligned RGBA8 B2T and padded strided T2B, and odd-offset RGB565 round-trip through `rb_swap_gpu`.
 
 ## NVN entry points
 
