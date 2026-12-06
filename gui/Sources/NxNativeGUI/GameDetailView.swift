@@ -39,6 +39,9 @@ struct GameDetailView: View {
     @State private var logRedOnly = false
     @State private var logSearch = ""
     @State private var showNoSavedBuild = false
+    @State private var prewarmUpload = true
+    @State private var prewarmStatus: String?
+    @State private var updatingPrewarm = false
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
@@ -152,6 +155,8 @@ struct GameDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
 
+                    let rebuilding = state.isRebuilding(game)
+                    let queued = state.isRebuildQueued(game)
                     Button {
                         if state.rebuild(game) {
                             onBack()   // the builder card shows the progress
@@ -159,10 +164,11 @@ struct GameDetailView: View {
                             showNoSavedBuild = true
                         }
                     } label: {
-                        Label("Rebuild", systemImage: "hammer")
+                        Label(rebuilding ? "Rebuilding…" : queued ? "Rebuild (queued)" : state.isBuildBusy ? "Queue Rebuild" : "Rebuild",
+                              systemImage: "hammer")
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
-                    .disabled(state.isBuilding)
+                    .disabled(rebuilding || queued)
                     .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
                           ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
 
@@ -250,6 +256,10 @@ struct GameDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(6)
                     }
+                }
+
+                if game.supportsPrewarmManifest || game.supportsPrewarmUpload {
+                    prewarmBox
                 }
 
                 // Account, Cloud Saves, Controls, LAN
@@ -745,6 +755,60 @@ struct GameDetailView: View {
 
     // MARK: - Actions & Loaders
 
+    /// The launcher window's Prewarm rows (Launcher.swift): the community list update, run by the app itself
+    /// (`--update-prewarm`), and the community upload choice (`prewarm.upload`).
+    private var prewarmBox: some View {
+        GroupBox("Prewarm") {
+            VStack(alignment: .leading, spacing: 10) {
+                if game.supportsPrewarmManifest {
+                    if game.canUpdatePrewarm {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Update prewarm list")
+                                Text(prewarmStatus ?? "Download the latest community prewarm list from GitHub.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if updatingPrewarm { ProgressView().controlSize(.small) }
+                            Button("Update") {
+                                updatingPrewarm = true
+                                prewarmStatus = "Checking GitHub…"
+                                let target = game
+                                Task.detached(priority: .userInitiated) {
+                                    let result = PrewarmListUpdate.run(target)
+                                    await MainActor.run {
+                                        prewarmStatus = result.summary
+                                        updatingPrewarm = false
+                                    }
+                                }
+                            }
+                            .disabled(updatingPrewarm)
+                        }
+                    } else {
+                        Text("Rebuild this app to update its prewarm list from here (it was packed before it could do it without its window).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if game.supportsPrewarmUpload {
+                    Toggle(isOn: Binding(get: { prewarmUpload }, set: { prewarmUpload = $0; game.preferences.prewarmUpload = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Contribute prewarm lists automatically")
+                            Text("Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                }
+            }
+            .padding(6)
+        }
+    }
+
     private func reloadAll() {
         reloadSettings()
         reloadCheats()
@@ -766,6 +830,10 @@ struct GameDetailView: View {
         }
 
         cloudSavesFolder = game.preferences.cloudSavesFolder
+        prewarmUpload = game.preferences.prewarmUpload
+        if !updatingPrewarm {
+            prewarmStatus = PrewarmListUpdate.installedSummary(for: game, envOverrides: overrides)
+        }
         selectedUserSlot = game.preferences.selectedUserSlot
         lanPeers = game.preferences.lanPeers
         keyMap = game.preferences.keyMap
