@@ -2170,7 +2170,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
+    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
@@ -2286,7 +2286,11 @@ def glslc_done(d):   # capture files written whole: a GLSLC output (magic 0x1986
     return out
 
 
-def apple_silicon():   # hw.optional.arm64 is 1 on Apple silicon (for a Python under Rosetta too); an Intel Mac has no such key
+def apple_silicon():
+    """On macOS an arm64 process already proves Apple silicon, without spawning sysctl (a Seatbelt sandbox may refuse hw.optional.arm64 with "Operation not permitted").
+    For x86_64 Python, hw.optional.arm64 is 1 under Rosetta on Apple silicon (so check_native_python() names Rosetta) and missing on an Intel Mac"""
+    if sys.platform != 'darwin': return False
+    if os.uname().machine == 'arm64': return True
     return subprocess.run(['sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True).stdout.strip() == '1'
 
 
@@ -2664,7 +2668,7 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
-    if api == 'vk' and (route := g.get('vk_capture_route', '')): henv['DM_KEYS'] = route
+    if route := g.get(f'{api}_capture_route', ''): henv['DM_KEYS'] = route
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
