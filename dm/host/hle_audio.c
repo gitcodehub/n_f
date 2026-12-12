@@ -111,7 +111,10 @@ static void notify_release(aout *a) {
 
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c: under DM_QOS_MAP a helper thread sets its own class instead of inheriting its creator's
 static void *event_notify(void *p) {
-    aout *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
+    aout *a = p;
+    // The guest audio thread cannot refill until we signal. A new pthread can start at default QoS
+    // even with an interactive creator. Request the refill thread's class independently of DM_QOS_MAP.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
         if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
@@ -126,6 +129,14 @@ static void *event_notify(void *p) {
             dispatch_semaphore_signal(a->notify_sem);
     }
     return NULL;
+}
+
+// On 32-bit ARM, guest AudioOutBuffer/AudioInBuffer structs hold a 32-bit guest address in b->ptr,
+// while host-internal DeviceSink / OutputStream blocks hold a 64-bit host pointer.
+static inline uint8_t *aout_buf_data(const aout_buf *b) {
+    uintptr_t p = (uintptr_t)b->ptr;
+    if (g_is_arm32 && p && p < 0x100000000ull) return (uint8_t *)arm32_ptr((uint32_t)p);
+    return (uint8_t *)b->ptr;
 }
 
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
@@ -149,15 +160,16 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
             memset(dst, 0, n); break; }
         aout_buf *b = a->q[qh & (QMAX - 1)];
+        uint8_t *bdata = aout_buf_data(b);
         uint64_t k = b->size - a->pos; if (k > n) k = n;
-        memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+        memcpy(dst, bdata + a->pos, k);
         dst += k; n -= k; a->pos += k;
         uint64_t tail = b->size - a->pos;
         // Large requests can leave part of a block queued. Copy that tail before returning the guest buffer
         // so its producer has until the next callback to refill it, even when it only submits two blocks.
         if (!n && stage_tail && tail && tail <= sizeof a->staged &&
             tail <= STAGED_FRAMES * sizeof(int16_t) * (unsigned)a->ch) {
-            memcpy(a->staged, (uint8_t *)b->ptr + a->pos, (size_t)tail);
+            memcpy(a->staged, bdata + a->pos, (size_t)tail);
             a->staged_pos = 0; a->staged_size = (size_t)tail;
             a->pos = b->size;
         }
@@ -212,18 +224,18 @@ static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) {
         }
         return;
     }
+    // Even a nominal 5 ms device callback can leave a short tail of a guest block.
+    // Copy it before returning the descriptor so the producer can refill during the next callback.
     if (a->ch != 6 || a->dev_ch == 6) {
-        int stage_tail = a->allow_early_release && bytes > (RATE / 200) * sizeof(int16_t) * (unsigned)a->ch;
-        pull_pcm(a, dst, bytes, stage_tail);
+        pull_pcm(a, dst, bytes, a->allow_early_release);
         return;
     }
     enum { BLOCK = 128, CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
     int16_t scratch[BLOCK * 6], *out = (int16_t *)dst;
     uint64_t frames = bytes / (2 * sizeof *out);
-    int stage_tail = a->allow_early_release && frames > RATE / 200;
     while (frames) {
         uint64_t n = frames < BLOCK ? frames : BLOCK;
-        pull_pcm(a, (uint8_t *)scratch, n * 6 * sizeof *scratch, stage_tail && n == frames);
+        pull_pcm(a, (uint8_t *)scratch, n * 6 * sizeof *scratch, a->allow_early_release && n == frames);
         for (uint64_t i = 0; i < n; i++) {
             const int16_t *p = scratch + 6 * i;
             int64_t c = (int64_t)p[2] * CC + (int64_t)p[3] * CL;
@@ -945,7 +957,7 @@ static void audio_dump(aout *a, const aout_buf *b) {
         }
     }
     if (!a->dump || !b || !b->ptr || !b->size) return;
-    if (!a->sink_pcm) { fwrite(b->ptr, 1, (size_t)b->size, a->dump); return; }
+    if (!a->sink_pcm) { fwrite(aout_buf_data(b), 1, (size_t)b->size, a->dump); return; }
     enum { BLOCK = 128 };
     const unsigned ch = a->dump_ch == 6 ? 6 : 2, off = ch == 6 ? 0 : 6;
     const int16_t *src = b->ptr;
@@ -1066,7 +1078,7 @@ static int ain_service(ain *a) {
             if (want > 512) want = 512;
             int got = dm_audio_input_read(a->stream, mono, (int)want);
             if (got <= 0) break;
-            int16_t *dst = (int16_t *)((uint8_t *)b->ptr + b->offset + a->filled);
+            int16_t *dst = (int16_t *)(aout_buf_data(b) + b->offset + a->filled);
             if (a->ch == 1) {
                 memcpy(dst, mono, (size_t)got * sizeof *dst);
             } else {

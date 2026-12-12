@@ -69,8 +69,21 @@ class JobSelection(unittest.TestCase):
         self.assertEqual(check_ci.select_jobs(['dm/gfx/tools/own_compilers.py'], fast=True), ['lint-python', 'tool-tests'])
         self.assertEqual(
             check_ci.select_jobs(['dm/gfx/tools/host_msl.py']),
-            ['lint-python', 'tool-tests', 'host-tests', 'sanitizers', 'build'],
+            ['lint-python', 'tool-tests', 'host-tests', 'sanitizers', 'build', 'ios-build'],
         )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/tools/gen_arm32_bridges.py']),
+            ['lint-python', 'tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build'],
+        )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/tools/arm32_xlate.c']),
+            ['tool-tests', 'host-tests', 'sanitizers', 'build'],
+        )
+        self.assertEqual(
+            check_ci.select_jobs(['dm/host/Makefile']),
+            ['tool-tests', 'lint-c', 'host-tests', 'sanitizers', 'build', 'ios-build'],
+        )
+        self.assertIn('dm/tools/tests/test_host_headers.py', check_ci.select_tool_tests(['dm/host/Makefile']).files)
 
     def test_host_c_change_triggers_full_c_pipeline_and_focused_tool_tests(self):
         self.assertEqual(
@@ -361,8 +374,10 @@ class WorkflowParsing(unittest.TestCase):
             use_ccache=True,
         )
         run_bins = next(s for s in host_steps if '--run-bins' in s.cmd)
-        self.assertIn('t_yaz0', run_bins.cmd)
-        self.assertIn('t_dirty_reuse', run_bins.cmd)
+        parsed = check_ci.parse_args(run_bins.cmd[2:])
+        self.assertEqual(parsed.parallel, 4)
+        self.assertEqual(parsed.bin_dir, 'dm/gfx/tests')
+        self.assertEqual(parsed.run_bins, ['t_yaz0', 't_dirty_reuse'])
         build_cpu = next(s for s in host_steps if s.label.startswith('Build 2 CPU-only'))
         self.assertIn('CCACHE=ccache', build_cpu.cmd)
 
@@ -428,6 +443,7 @@ class WorkflowParsing(unittest.TestCase):
             bad.chmod(0o755)
             self.assertEqual(check_ci.run_parallel_bins(['t_ok'], cwd=root, parallel=2), 0)
             self.assertEqual(check_ci.run_parallel_bins(['t_ok', 't_bad'], cwd=root, parallel=2), 1)
+            self.assertEqual(check_ci.main(['-j', '2', '--bin-dir', str(root), '--run-bins', 't_ok']), 0)
 
 
 class PrePushHook(unittest.TestCase):

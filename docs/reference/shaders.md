@@ -579,6 +579,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` lists a file that starts with `PAK` by its own header (`heaps_pak_files`; a file that does not parse as one, ending in `DATA`, goes on to the other readers), reads only its `shaders.cache.nx`, and decodes each comment (`heaps_shaders`). Each output holds both stages, so they pair with each other ([GLSLC outputs holding several stages](#glslc-outputs-holding-several-stages)).
 - **Found on:** [Dead Cells](../../dm/games/0100646009FBE000/README.md): `res1.pak`, 1,222 outputs, 1,262 unique shaders and 1,222 pairs.
 
+### Kha / Kinc NVN shaders in Haxe-serialized strings
+
+- **Symptom:** the NSP script stops at `the shader split found no shaders in main or the RomFS` on a Haxe/hxcpp game using Kha and Kinc (`kha.Shaders`, `Kore::Graphics4::Shader`) whose RomFS holds only media and JSON data.
+- **Cause:** `kha.Shaders` embeds each compiled `.switch` shader blob in `main`'s read-only data as a Haxe `Unserializer` `Bytes` string (`s<len>:<haxe-base64>`, using Haxe's unpadded `A-Za-z0-9%:` alphabet). At startup `kha.Shaders.initShaders()` unserializes each string and passes the raw bytes to `kinc_g4_shader_init`, which reads `{u32 control_len, u8 control[control_len], u32 code_len, u8 code[code_len]}` followed by Kinc's uniform and attribute reflection table. Because the bytes are base64-encoded, raw `CTL_MAGIC` (`34 12 76 98`) never appears in `main`.
+- **Fix:** `shader_split.py` (`kha_shaders`, guarded by `KHA_SHADER_MAGIC = b'ADQSdp'`, the Haxe base64 encoding of byte 3 of `control_len` `< 16 MiB` plus `CTL_MAGIC` at payload offset 4) decodes each matching `s<len>:` string with `haxe_b64_decode`, validates the control and code spans with `glslc_stage` and `check`, and emits each NVN stage.
+- **Check:** `dm/tools/tests/test_split_kha.py` covers `haxe_b64_decode` across all remainder lengths, valid vertex/pixel Kha shader blobs in `main`, ignoring non-shader Haxe strings, and `[RED]` rejection of truncated or out-of-bounds payloads.
+- **Found on:** [CrossCode](../../dm/games/01003D90058FC000/README.md) (1.0.19 / `v983040`): 6 unique NVN stages (3 vertex, 3 pixel) embedded in `main`.
+
 ### Gzip-wrapped shader archives
 
 - **Symptom:** only movies render, while the 3D scene reports missing shaders and programs without a vertex stage; the shader split finds loose programs but misses those in `Shaders/Shaders.arc.gz`.
@@ -607,6 +615,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** the games also read GLSLC outputs from zlib-compressed `tdpack` members in RomFS. Some outputs contain extra control magic in their metadata. The 32-byte databin layout points directly to the offset and lengths. The 24-byte layout puts those fields eight bytes past the pointer and can point inside a `rom:/` name for an external file. Texture-only `tdpack` members are valid and contain no GLSLC.
 - **Fix:** the splitter reads both layouts from the spacing of the initial records. It recognizes compact external names by their terminated path and the all-ones offset in the descriptor before it. It accounts for the update's payload alignment and scans `tdpack` members that contain GLSLC magic. GLSLC uses the GPU section table before falling back to signatures.
 - **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md) 1.0.4, [NINJA GAIDEN Σ2](../../dm/games/0100696014F4A000/README.md) 1.0.2, and [NINJA GAIDEN 3: Razor's Edge](../../dm/games/01002AF014F4C000/README.md) 1.0.1. Their base archives contribute 1,283, 260, and 306 distinct stages respectively. The update archives add no shaders.
+
+### Team Ninja's `.lnk` archives
+
+- **Symptom:** the shader split finds only the shaders in `main`, run-time GLSLC captures, and 23 uncompressed outputs in `/00/data_00.lnk` (304 total), while boot and gameplay report `[RED] shader … is not in the shader map` for dozens of missing keys.
+- **Cause:** Team Ninja's `.lnk` archives start with an 8-byte `bNNN\0\0\0\0` tag, 64-bit member count, archive size, and alignment (`0x800`), followed by 32-byte `{offset, raw_size, stored_size, flags}` records. Compressed members (`flags = 1`) store 16-byte-aligned chunks prefixed by a `u32` header (`0x8000 | len` for a zlib stream, or `len` for a raw chunk). Compressed `tdpack\0\0` and `_S2G3000` (G2S) members hold 256 more GLSLC outputs that a raw scan misses.
+- **Fix:** `ktgl_lnk_shaders` in `shader_split.py` validates the `.lnk` header and member table, probes only the first chunk of compressed members to skip non-shader assets, inflates matching `tdpack` and G2S members, and passes those containing `GLSLC` magic to `glslc_shaders`. `dm/tools/tests/test_split_ktgl_lnk.py` checks compressed/raw chunks, member filtering, and malformed archive rejection.
+- **Found on:** [DEAD OR ALIVE Xtreme 3 Scarlet](../../dm/games/01009CC00C97C000/README.md) 1.0.6: 304 → 551 distinct shaders (270 from `/00/data_00.lnk`, 274 in `main`, 7 from run-time GLSLC capture), covering every shader seen in boot and gameplay and all 138 shader keys in its prewarm list.
 
 ### Team Ninja's sized chunked zlib `.ZL_` files
 
