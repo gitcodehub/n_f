@@ -1995,15 +1995,43 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
             }
         }
         NSString *path = [dir stringByAppendingPathComponent:dest];
-        if ([u.path.stringByStandardizingPath.lowercaseString isEqualToString:path.stringByStandardizingPath.lowercaseString]) continue;   // already the folder's own file
-        if ([fm fileExistsAtPath:path]) {
+        NSURL *destURL = [NSURL fileURLWithPath:path];
+        NSURL *resolvedSrc = u.URLByResolvingSymlinksInPath ?: u;
+        NSURL *resolvedDst = destURL.URLByResolvingSymlinksInPath ?: destURL;
+        BOOL destExists = [fm fileExistsAtPath:path];
+        if (destExists) {
+            id srcID = nil, dstID = nil;
+            [resolvedSrc getResourceValue:&srcID forKey:NSURLFileResourceIdentifierKey error:nil];
+            [resolvedDst getResourceValue:&dstID forKey:NSURLFileResourceIdentifierKey error:nil];
+            BOOL sameFile = (srcID && dstID)
+                ? [srcID isEqual:dstID]
+                : [resolvedSrc.URLByStandardizingPath isEqual:resolvedDst.URLByStandardizingPath];
+            if (sameFile) continue;   // already the folder's own file
             if (![self ask:[NSString stringWithFormat:@"Replace %@?", dest] info:[NSString stringWithFormat:@"The current one is kept as %@.bak (an older %@.bak is replaced).", dest, dest] yes:@"Replace"]) continue;
-            NSString *bak = [path stringByAppendingString:@".bak"];
-            [fm removeItemAtPath:bak error:nil];
-            [fm moveItemAtPath:path toPath:bak error:nil];
         }
         NSError *e = nil;
-        if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:path] error:&e]) any = YES;
+        NSURL *dirURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+        NSURL *stagingDir = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:dirURL create:YES error:&e];
+        if (!stagingDir) {
+            LOG("[RED] cheats: cannot create staging folder for %s: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
+            continue;
+        }
+        NSURL *stagedURL = [stagingDir URLByAppendingPathComponent:dest];
+        if (!stagedURL) {
+            [fm removeItemAtURL:stagingDir error:nil];
+            LOG("[RED] cheats: cannot stage %s into the cheats folder", u.path.UTF8String);
+            continue;
+        }
+        BOOL ok = [fm copyItemAtURL:resolvedSrc toURL:stagedURL error:&e];
+        if (ok) {
+            if (destExists) {
+                ok = [fm replaceItemAtURL:destURL withItemAtURL:stagedURL backupItemName:[dest stringByAppendingString:@".bak"] options:NSFileManagerItemReplacementWithoutDeletingBackupItem resultingItemURL:nil error:&e];
+            } else {
+                ok = [fm moveItemAtURL:stagedURL toURL:destURL error:&e];
+            }
+        }
+        [fm removeItemAtURL:stagingDir error:nil];
+        if (ok) any = YES;
         else LOG("[RED] cheats: cannot copy %s into the cheats folder: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
     }
     if (any) { dm_cheats_reload(); _detailsFor = -1; [self refresh]; [self fillDetails]; }
@@ -2500,8 +2528,13 @@ void front_run(void (*guest)(void)) {
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();
         pads_start();
-        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
+            if (e.type == NSEventTypeFlagsChanged) {   // Shift, Control and Option come only as flagsChanged: as keys of DM_KEYMAP (input_map.h), not pressed with ⌘ held (⌘⇧K)
+                int down = key_modifier_down(e.keyCode, e.modifierFlags);
+                if (key_code_modifier(e.keyCode) && key_code_bindable(e.keyCode) && !(down && (e.modifierFlags & NSEventModifierFlagCommand))) on_key(e, down);
+                return e;   // the window and the menus still see the modifiers
+            }
             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
             if (e.type == NSEventTypeKeyDown && fn_shortcut(e)) return e;   // fn (Globe) + a letter is the system's (fn+F full screen, GitHub issue #873), not the game's F
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
