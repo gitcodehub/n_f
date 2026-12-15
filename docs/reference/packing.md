@@ -118,6 +118,13 @@
 - **Fix:** `Package.meta()` normalizes a shifted block at read time. NACP and icon payloads determine the numbering when they can, with type 0 or a non-32-byte type 7 as fallback markers ([nup PR #32](https://github.com/a55uka/nup/pull/32)). The same reader omits NACP records whose size differs from `0x4000` before scanning or extraction uses them. Extraction reports these decisions once per package.
 - **Found on:** a sample written with upstream `nup` at `a4840f06` reproduced the swapped files. A Resident Evil 4 archive confirmed shifted numbering. A Super Mario Bros. Wonder archive contained a valid NACP at type 2 alongside shifted records.
 
+### A NUP loses the version and languages in its control.nacp
+
+- **Symptom:** An update has a `control.nacp` file, but the extraction omits it. The derived profile reports `?` for the display version and the language picker offers every language.
+- **Cause:** The NUP stores the file beside `exefs/` and `romfs/` in the update package. The reader looked only in the package's metadata block.
+- **Fix:** When the block has no usable NACP, `Package.meta()` reads the same package's root `control.nacp` after checking its declared size. The file reader verifies the hash and `nacp_like` rejects icons and program descriptors. Scanning and extraction use the same control data.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) v720896.
+
 ### Flattened Switch 2 Edition upgrade pack NUPs
 
 - **Symptom:** a single-program Switch 2 Edition NUP that flattens Switch 1's RomFS into program 1's `RomFS.img` and leaves the upgrade add-on apart in `aoc/` crashes at boot. Breath of the Wild – Nintendo Switch 2 Edition crashes on a null pointer reading `Model/TexH.byml` (`main+0x141117c`), and never mounts `conorig:` or `aocup:`. Super Mario Bros. Wonder – Nintendo Switch 2 Edition crashes 0.23 s into `nnMain` on a null `this` in a constructor (`CRASH sig=11 addr=0x8 pc=main+0x866688`), before it mounts a save: its heap manager has no root heap.
@@ -321,6 +328,13 @@
 - **Fix:** read layout -12 with 64-bit path hashes and preserve all offset bits. The existing bounded RFPK decoder reads its compressed shader members.
 - **Found on:** [The LEGO NINJAGO Movie Video Game](../../dm/games/01007FC00206E000/README.md) 1.0.2. The five indices identify 2,166 RFPK shader members. All decoded and the split rose from 431 to 7,716 unique stages with no unreadable archives.
 
+### TT Games CC4 index rejects a non-shader duplicate file hash
+
+- **Symptom:** the shader split stops with `duplicate CC4 file hash` on a TT Games `.DAT` archive even though no `.nnx_shaders` member collides.
+- **Cause:** `ttdat.py` rejected any repeated hash anywhere in the CC4 index. Non-shader entries can share a hash (particularly in 32-bit layout -11 indices), and the reader only resolves `.nnx_shaders` members.
+- **Fix:** record repeated hashes while scanning the index and raise (`its CC4 file hash is shared by several files`) only when a `.nnx_shaders` member looks up a shared hash.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) (`01003A30012C0000`, `v196608`, `GAME0.DAT`, [PR #4077](https://github.com/seedds/nxnative/pull/4077)). With the fix, the reporter built all 24,063 of 24,063 iOS shaders.
+
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
 - **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).
@@ -334,6 +348,13 @@
 - **Cause:** The executable links EGL and names `glShaderSource` alongside its NVN loader. The packer used the OpenGL names as renderer evidence without looking for the compiled NVN programs in the extracted RomFS.
 - **Fix:** When both loaders are present and there are no recognized OpenGL sources, GLSLC file headers in the RomFS or in ZIP members select the existing NVN shader build. The survey sees the outer archive headers, so the packer resolves this ambiguity after extraction.
 - **Found on:** [DOOM + DOOM II](../../dm/games/01008CB01E52E000/README.md) 1.0.6. The Mac boot uses NVN 55.15. The existing ZIP splitter reads 101 GLSLC outputs from `switch.kpf` and builds all 63 distinct shaders.
+
+### An OpenGL launcher hands off to NVN
+
+- **Symptom:** The chapter selector renders, then choosing a chapter aborts with `FATAL cannot read the shader map` on the first NVN submit.
+- **Cause:** The launcher compiles GLSL through EGL. The same executable switches to NVN for gameplay. Classifying the entire program as OpenGL left out the shader map and NVN libraries.
+- **Fix:** For a profile with a recorded GL capture, `profile_guess.py` selects the NVN split when the EGL program also imports the NVN loader, names `nvnQueuePresentTexture` and contains a GLSLC output with a control signature inside its declared bounds. The packer already builds the recorded GL stages alongside the NVN libraries. The loader alone can serve a movie helper.
+- **Found on:** [The Journey Down Trilogy](../../dm/games/01008EF00C900000/README.md). All three chapter menus require the switch.
 
 ### The shader package and the shader map come from different splits
 
