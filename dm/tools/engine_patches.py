@@ -7,9 +7,10 @@ import bisect
 import struct
 
 import nso_asm
+import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
-from nso_match import Function, MatchError, _signed, adrp_add_target
+from nso_match import Function, MatchError, _relative, _signed, adrp_add_target
 
 
 def check_redengine_va_reserve(module, start):
@@ -1527,6 +1528,121 @@ def locate_unity_2018_threaded_stream_buffer(module):
     ]
 
 
+def _locate_snowdrop_unused_slot_pool(module):
+    """Locate Snowdrop's guarded startup initializer reserving 4,194,304 x 272-byte slots before the three-pool allocator."""
+    if snowdrop_pools.find(module.image, module.text_end)[0] is None:
+        raise MatchError('not a Snowdrop three-pool engine binary')
+    ws = module.text
+    starts = sorted(module.functions)
+    hits = []
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    for idx_abs, w_cnt in enumerate(ws):
+        if w_cnt not in (0x52a00801, 0x320a03e1):  # mov w1, #0x400000 (movz or orr bitmask)
+            continue
+        fn_start = fn_of(idx_abs * 4)
+        if fn_start is None:
+            continue
+        fn_end = module.functions[fn_start]
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        w1_k = idx_abs - base_i
+        # Find the direct bl right after mov w1, #0x400000 (straight-line arg setup).
+        bl_k = None
+        for k in range(w1_k + 1, min(len(fws), w1_k + 8)):
+            u = fws[k]
+            if (u & 0xfc000000) == 0x94000000:
+                bl_k = k
+                break
+            if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                break
+            if (u & 31) == 1 and (u & 0xffc00000) not in (0xb9000000, 0xf9000000, 0x39000000):
+                break
+        if bl_k is None:
+            continue
+        arg_lo = max(0, bl_k - 7)
+        # Verify Pool::Init(xP, 0x400000, 0x110, 0, 0): w2=#0x110, w3=0, w4=0, mov x0, xP.
+        w2_ks = [k for k in range(arg_lo, bl_k) if fws[k] == 0x52802202]
+        w3_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e3, 0xaa1f03e3, 0x52800003)]
+        w4_ks = [k for k in range(arg_lo, bl_k) if fws[k] in (0x2a1f03e4, 0xaa1f03e4, 0x52800004)]
+        x0_ks = [k for k in range(arg_lo, bl_k)
+                 if (fws[k] & 0xffe0ffff) == 0xaa0003e0 and 19 <= ((fws[k] >> 16) & 31) <= 28]
+        if not (w2_ks and w3_ks and w4_ks and len(x0_ks) == 1):
+            continue
+        r_pool = (fws[x0_ks[0]] >> 16) & 31
+        setup_lo = min(w1_k, w2_ks[-1], w3_ks[-1], w4_ks[-1], x0_ks[0])
+        if any(_relative(fws[k]) or fws[k] in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) for k in range(setup_lo, bl_k)):
+            continue
+        # Reject any branch landing inside the argument setup window.
+        fn = Function(module, fn_start, [])
+        targets = fn.branch_targets()
+        if any(fn_start + j * 4 in targets for j in range(setup_lo + 1, bl_k + 1)):
+            continue
+        # Verify the pool pointer xP was materialized from a GOT/BSS address before the call.
+        got_ok = False
+        for m in range(bl_k - 1, -1, -1):
+            um = fws[m]
+            is_ldr = (um & 0xffc0001f) == (0xf9400000 | r_pool)
+            is_add = (um & 0xffc0001f) == (0x91000000 | r_pool)
+            if not (is_ldr or is_add):
+                continue
+            rp = (um >> 5) & 31
+            if any((fws[k] & 0x9f00001f) == (0x90000000 | rp) for k in range(max(0, m - 5), m)):
+                got_ok = True
+                break
+        if not got_ok:
+            continue
+        # Verify the callee computes umull x3, w2, w1 (slot_size * slot_count).
+        callee = (base_i + bl_k) * 4 + _signed(fws[bl_k] & 0x3ffffff, 26) * 4
+        if callee not in module.functions:
+            continue
+        callee_ws = ws[callee // 4:min(module.functions[callee] // 4, callee // 4 + 10)]
+        if not any(u in (0x9ba17c43, 0x9ba27c23) for u in callee_ws):  # umull x3, w2, w1 / umull x3, w1, w2
+            continue
+        # Verify post-call check: tbz/cbz w0, skip; ldr xT, [xP, #off1]; str xT, [xP, #off2].
+        if bl_k + 3 >= len(fws):
+            continue
+        w_chk, w_ld, w_st = fws[bl_k + 1], fws[bl_k + 2], fws[bl_k + 3]
+        if (w_chk & 0xfff8001f) != 0x36000000 and (w_chk & 0xff00001f) != 0x34000000:
+            continue
+        if (w_ld & 0xffc003e0) != (0xf9400000 | (r_pool << 5)):
+            continue
+        r_tmp = w_ld & 31
+        off1 = ((w_ld >> 10) & 0xfff) * 8
+        if (w_st & 0xffc003ff) != (0xf9000000 | (r_pool << 5) | r_tmp):
+            continue
+        off2 = ((w_st >> 10) & 0xfff) * 8
+        if off1 == off2:
+            continue
+        # Verify guarded static initializer imports (__cxa_guard_acquire, memset, __cxa_guard_release).
+        imports = set()
+        for k, u in enumerate(fws):
+            if (u & 0x7c000000) == 0x14000000:  # b or bl
+                tgt = (base_i + k) * 4 + _signed(u & 0x3ffffff, 26) * 4
+                sym = module._plt_import(tgt)
+                if sym:
+                    imports.add(sym)
+        if not {'__cxa_guard_acquire', '__cxa_guard_release', 'memset'} <= imports:
+            continue
+        hits.append((
+            fn_start,
+            [(
+                w1_k * 4,
+                struct.pack('<I', w_cnt).hex(),
+                '2100a052',
+                'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)',
+            )],
+        ))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 Snowdrop unused 272-byte slot pool initializer, found {len(hits)}')
+    return hits
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -1577,11 +1693,7 @@ MATCH_CUTS = {'main': [
     # page pools and UI contexts across updates and regional SKUs. Marked alias_only so 64 GiB Mac hosts restore the original instruction at load.
     {'name': 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots for iOS alias region',
      'alias_only': True,
-     'size': 0x168,
-     'fingerprints': ['fbdd5e03b2b3efd6558df12bfddad8ec015d50ac92c2e0dd46f27a6285a5fb9d'],
-     'cuts': [
-         (0xf4, '0108a052', '2100a052', 'Snowdrop unused 272-byte slot pool: 4,194,304 → 65,536 slots, 1.06 GiB → 17 MiB (mov w1,#0x10000)'),
-     ]},
+     'locate': _locate_snowdrop_unused_slot_pool},
 
     # Monolith creates several ml::Memory::Region heaps (including CloudData and LayerData) through Region::create's wrapper with isThreadSafe=0 (w3=wzr) and immediately
     # queues concurrent async DevFileThread loads into them. On Switch all four DevFileThread workers share Core 1 at equal priority 46 so mspace_malloc never overlaps; on
@@ -2364,6 +2476,277 @@ def hal_basil_initialize_base_system_88(ctx):
     _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
 
 
+_ktgl_flag_only_ops = frozenset(('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn'))
+_ktgl_flag_readers = frozenset((
+    'b.eq', 'b.ne', 'b.cs', 'b.hs', 'b.cc', 'b.lo', 'b.mi', 'b.pl',
+    'b.vs', 'b.vc', 'b.hi', 'b.ls', 'b.ge', 'b.lt', 'b.gt', 'b.le',
+    'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'cinc', 'cinv', 'cneg',
+    'ccmp', 'ccmn', 'fcsel', 'fccmp', 'fccmpe', 'adc', 'adcs', 'sbc', 'sbcs',
+    'ngc', 'ngcs', 'mrs',
+))
+
+
+def _ktgl_gpr_num(name):
+    if len(name) >= 2 and name[0] in ('x', 'w') and name[1:].isdigit():
+        return int(name[1:])
+    return None
+
+
+def _ktgl_op_gprs(op):
+    rd, wr = op.regs_access()
+    rset = {n for r in rd if (n := _ktgl_gpr_num(op.reg_name(r))) is not None}
+    if op.mnemonic in _ktgl_flag_only_ops:
+        wset = set()
+    else:
+        wset = {n for r in wr if (n := _ktgl_gpr_num(op.reg_name(r))) is not None}
+    return rset, wset
+
+
+def _ktgl_reg_dead_at(fn, ops, start_idx, reg_num):
+    """True when no intra-function path from start_idx reads x/w<reg_num> before overwriting it or returning."""
+    n = len(ops)
+    seen, stack = set(), [start_idx]
+    while stack:
+        i = stack.pop()
+        if i in seen or not 0 <= i < n:
+            continue
+        seen.add(i)
+        op = ops[i]
+        rset, wset = _ktgl_op_gprs(op)
+        if reg_num in rset:
+            return False
+        if reg_num in wset:
+            continue
+        mn = op.mnemonic
+        if mn in ('ret', 'retaa', 'retab'):
+            continue
+        if mn == 'br':
+            return False
+        if mn in ('bl', 'blr') and reg_num < 19:
+            continue
+        br = _relative(fn.words[i])
+        if br:
+            tgt = (op.address + br[1] - fn.start) // 4
+            if mn == 'b':
+                if not 0 <= tgt < n:
+                    return False
+                stack.append(tgt)
+            else:
+                if 0 <= tgt < n:
+                    stack.append(tgt)
+                stack.append(i + 1)
+        else:
+            stack.append(i + 1)
+    return True
+
+
+def _locate_ktgl_batch_inflate_tasks(module):
+    """Locate KTGL's unbatched 16 KiB parallel compressed-stream inflate reader structurally."""
+    ws = module.text
+    starts = sorted(module.functions)
+    hits = []
+    seen_fns = set()
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    for idx_abs, w_cap in enumerate(ws):
+        if (w_cap & 0xfffffc00) != 0xd34efc00:  # lsr xChunks, xRem, #14
+            continue
+        r_chunks, r_rem = w_cap & 31, (w_cap >> 5) & 31
+        if not (19 <= r_chunks <= 28) or r_rem == 31 or r_chunks == r_rem:
+            continue
+        fn_start = fn_of(idx_abs * 4)
+        if fn_start is None or fn_start in seen_fns:
+            continue
+        fn_end = module.functions[fn_start]
+        fws = ws[fn_start // 4:fn_end // 4]
+        # Fast pre-filter: KTGL's compressed stream reader holds its sync/queue pointer past the 16 KiB inline buffer.
+        if not any((u & 0xffc00000) == 0xf9400000 and 0x4000 <= (((u >> 10) & 0xfff) * 8) < 0x4100 for u in fws):
+            continue
+        seen_fns.add(fn_start)
+        fn = Function(module, fn_start, [])
+        ops = fn._decoded()
+        targets = fn.branch_targets()
+        cap_idx = idx_abs - fn_start // 4
+
+        # 1. Straight-line from cap_site (lsr xChunks, xRem, #14) -> cbz w/xChunks -> cmp wChunks, #1 -> b.ne loop_entry.
+        zero_idx = cmp_idx = loop_idx = None
+        cap_ok = True
+        for j in range(cap_idx + 1, min(len(fws) - 1, cap_idx + 10)):
+            if fn_start + j * 4 in targets:
+                cap_ok = False
+                break
+            u = fws[j]
+            if zero_idx is None and (u & 0x7f00001f) == (0x34000000 | r_chunks):  # cbz w/xChunks, zero_tgt
+                zero_idx = j + _signed((u >> 5) & 0x7ffff, 19)
+                continue
+            if u == (0x7100041f | (r_chunks << 5)):  # cmp wChunks, #1
+                nxt = fws[j + 1]
+                if (nxt & 0xff00001f) == 0x54000001 and fn_start + (j + 1) * 4 not in targets:  # b.ne loop_entry
+                    cmp_idx = j
+                    loop_idx = (j + 1) + _signed((nxt >> 5) & 0x7ffff, 19)
+                break
+            op = ops[j]
+            if op.mnemonic in _ktgl_flag_readers or _relative(u) or op.mnemonic in ('bl', 'br', 'blr', 'ret', 'retaa', 'retab'):
+                cap_ok = False
+                break
+        if not cap_ok or zero_idx is None or cmp_idx is None or loop_idx is None:
+            continue
+        if not (cap_idx < loop_idx < len(fws)):
+            continue
+
+        # 2. At loop_entry: load [xSelf, #0x40xx], compute chunks + 1 (unbatched), and atomically publish to [xSync, #cnt_off].
+        r_self = r_sync = cnt_off = add1_reg = pub_idx = None
+        for j in range(loop_idx, min(len(fws), loop_idx + 14)):
+            u = fws[j]
+            if r_sync is None and (u & 0xffc00000) == 0xf9400000:
+                off = ((u >> 10) & 0xfff) * 8
+                rs, rb = u & 31, (u >> 5) & 31
+                if 0x4000 <= off < 0x4100 and 19 <= rb <= 28 and rs != 31:
+                    r_sync, r_self = rs, rb
+            if add1_reg is None and (u & 0xffffffe0) == (0x11000400 | (r_chunks << 5)):  # add wT, wChunks, #1
+                add1_reg = u & 31
+            if r_sync is not None and cnt_off is None and (u & 0xffc003e0) == (0x91000000 | (r_sync << 5)):
+                cand_off = (u >> 10) & 0xfff
+                r_cnt = u & 31
+                if cand_off > 0:
+                    for k in range(j + 1, min(len(fws), j + 6)):
+                        uk = fws[k]
+                        is_swpal = (uk & 0xffe0fc00) == 0xb8e08000 and ((uk >> 5) & 31) == r_cnt
+                        is_stlxr = (uk & 0xffe0fc00) == 0x8800fc00 and ((uk >> 5) & 31) == r_cnt
+                        if is_swpal or is_stlxr:
+                            cnt_off, pub_idx = cand_off, k
+                            break
+        if r_self is None or r_sync is None or cnt_off is None or add1_reg is None or pub_idx is None:
+            continue
+
+        # 3. Per-chunk dispatch loop: vtable +0x40 call on xSelf, fixed +0x4000 stride on xDone, loop count == wChunks.
+        disp_back_idx = r_done = add_done_idx = None
+        for j in range(pub_idx + 1, len(fws)):
+            u = fws[j]
+            if (u & 0xff00001f) != 0x54000001:  # b.ne disp_body
+                continue
+            disp_body = j + _signed((u >> 5) & 0x7ffff, 19)
+            if not (pub_idx < disp_body < j):
+                continue
+            seg = fws[disp_body:j]
+            # Confirm vtable +0x40 call on xSelf: ldr xVt, [xSelf]; ldr xFn, [xVt, #0x40]; blr xFn.
+            vt_regs = {s & 31 for s in seg if (s & 0xffffffe0) == (0xf9400000 | (r_self << 5))}
+            fn_regs = {s & 31 for s in seg if (s & 0xfffffc00) == 0xf9402000 and ((s >> 5) & 31) in vt_regs}
+            has_vcall = any(s in {(0xd63f0000 | (r << 5)) for r in fn_regs} for s in seg)
+            if not has_vcall:
+                continue
+            # Confirm fixed 16 KiB increment: add xDone, xDone, #4, lsl #12 (not variable lsl #14 batching).
+            done_hits = [
+                (disp_body + k, s & 31) for k, s in enumerate(seg)
+                if (s & 0xfffffc00) == 0x91401000 and (s & 31) == ((s >> 5) & 31)
+                and 19 <= (s & 31) <= 28 and (s & 31) != r_self
+            ]
+            if len(done_hits) != 1:
+                continue
+            cand_done_idx, cand_done = done_hits[0]
+            # Confirm loop counter compares against wChunks right before b.ne.
+            if j < 2:
+                continue
+            w_cmp = fws[j - 1]
+            r_idx = None
+            if (w_cmp & 0xffe0fc1f) == 0x6b00001f:  # cmp wA, wB
+                a, b = (w_cmp >> 5) & 31, (w_cmp >> 16) & 31
+                if a == r_chunks:
+                    r_idx = b
+                elif b == r_chunks:
+                    r_idx = a
+            if r_idx is None or not any(s == (0x11000400 | (r_idx << 5) | r_idx) for s in seg[-6:]):
+                continue
+            disp_back_idx, r_done, add_done_idx = j, cand_done, cand_done_idx
+            break
+        if disp_back_idx is None or r_done is None or add_done_idx is None:
+            continue
+
+        # 4. Drain loop -> next_site: subs xTotal, xTotal, xDone; b.hi tail_inflate.
+        next_idx = r_total = None
+        for j in range(disp_back_idx + 1, min(len(fws) - 1, disp_back_idx + 48)):
+            u = fws[j]
+            if (u & 0xffe0fc00) != 0xeb000000:  # subs xD, xN, xM
+                continue
+            rd, rn, rm = u & 31, (u >> 5) & 31, (u >> 16) & 31
+            if rd != rn or rm != r_done or not (19 <= rd <= 28) or rd in (r_self, r_done, r_chunks, r_rem):
+                continue
+            nxt = fws[j + 1]
+            if (nxt & 0xff00001f) != 0x54000008:  # b.hi tail
+                continue
+            tail_idx = (j + 1) + _signed((nxt >> 5) & 0x7ffff, 19)
+            if not (j + 1 < tail_idx < len(fws)):
+                continue
+            next_idx, r_total = j, rd
+            break
+        if next_idx is None or r_total is None or zero_idx < next_idx:
+            continue
+
+        # Confirm drain loop checks/decrements [xSync, #cnt_off] and calls a work-stealing helper, with no udiv batching.
+        parallel_seg = fws[loop_idx:next_idx]
+        if any((u & 0xffe0fc00) == 0x1ac00800 for u in parallel_seg):  # udiv (already batched, e.g. Pokopia)
+            continue
+        drain_seg = fws[disp_back_idx + 1:next_idx]
+        has_drain_cnt = any((u & 0xffffffe0) == (0x91000000 | (cnt_off << 10) | (r_sync << 5)) for u in drain_seg)
+        has_drain_bl = any((u & 0xfc000000) == 0x94000000 for u in drain_seg)
+        if not (has_drain_cnt and has_drain_bl):
+            continue
+
+        # 5. Confirm xRem before cap_site was computed as xTotal - xDone (or x3 - xDone with mov xTotal, x3).
+        has_mov_x3 = any(u == (0xaa0303e0 | r_total) for u in fws[:cap_idx])
+        valid_srcs = {r_total} | ({3} if has_mov_x3 else set())
+        if not any(
+            (u & 0xdfe0fc00) == 0xcb000000 and (u & 31) == r_rem
+            and ((u >> 16) & 31) == r_done and ((u >> 5) & 31) in valid_srcs
+            for u in fws[max(0, cap_idx - 24):cap_idx]
+        ):
+            continue
+
+        # 6. Verify loop-invariant preservation (sp, xSelf, xTotal untouched; xDone updated only by +0x4000)
+        #    and scratch liveness (xRem dead at loop_entry and next_site+4; xChunks dead at next_site+4).
+        preserved_ok = True
+        for j in range(loop_idx, next_idx):
+            op = ops[j]
+            _, wr = op.regs_access()
+            wnames = {op.reg_name(r) for r in wr}
+            if 'sp' in wnames:
+                preserved_ok = False
+                break
+            _, wset = _ktgl_op_gprs(op)
+            if r_self in wset or r_total in wset:
+                preserved_ok = False
+                break
+            if r_done in wset and j != add_done_idx:
+                preserved_ok = False
+                break
+        if not preserved_ok:
+            continue
+        if not _ktgl_reg_dead_at(fn, ops, loop_idx, r_rem):
+            continue
+        if not (_ktgl_reg_dead_at(fn, ops, next_idx + 1, r_rem) and _ktgl_reg_dead_at(fn, ops, next_idx + 1, r_chunks)):
+            continue
+
+        hits.append((fn_start, {
+            'cap_off': cap_idx * 4,
+            'loop_off': loop_idx * 4,
+            'next_off': next_idx * 4,
+            'r_chunks': r_chunks,
+            'r_rem': r_rem,
+            'r_total': r_total,
+            'r_done': r_done,
+            'loop_word': struct.pack('<I', fws[loop_idx]).hex(),
+        }))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KTGL unbatched parallel inflate reader, found {len(hits)}')
+    return hits[0]
+
+
 # Koei Tecmo's KTGL compressed stream reader splits reads into 16 KiB chunks and
 # enqueues every CInflateTask up front before entering its work-stealing drain
 # loop. All tasks share a fixed 16,000-slot slab allocator (0x1f4000 / 0x80)
@@ -2374,41 +2757,53 @@ def hal_basil_initialize_base_system_88(ctx):
 # batch to 512 chunks (8 MiB, <= 2,560 slots across 5 workers) and loop back to
 # the parallel dispatch after draining while full 16 KiB chunks remain.
 def ktgl_batch_inflate_tasks(ctx):
-    cap_site = ctx.base + 0x84    # lsr x26, x24, #14
-    loop_entry = ctx.base + 0x140 # ldr x24, [x20, #0x4030]
-    next_site = ctx.base + 0x2a0  # subs x23, x23, x19
-    ctx.site(cap_site, '1aff4ed3')
-    ctx.site(loop_entry, '981a60f9')
-    ctx.site(next_site, 'f70213eb')
+    f = getattr(ctx, 'found', None) or {
+        'cap_off': 0x84,
+        'loop_off': 0x140,
+        'next_off': 0x2a0,
+        'r_chunks': 26,
+        'r_rem': 24,
+        'r_total': 23,
+        'r_done': 19,
+        'loop_word': '981a60f9',
+    }
+    r_chunks, r_rem, r_total, r_done = f['r_chunks'], f['r_rem'], f['r_total'], f['r_done']
+    cap_site = ctx.base + f['cap_off']
+    loop_entry = ctx.base + f['loop_off']
+    next_site = ctx.base + f['next_off']
 
     batch = 512
-    lsr_x26_x24_14 = 0xd34eff1a
-    cmp_x26_batch = 0xf100001f | (batch << 10) | (26 << 5)  # cmp x26, #512
-    bls_skip_mov = 0x54000049                                # b.ls +8
-    mov_w26_batch = 0x52800000 | (batch << 5) | 26           # mov w26, #512
-    sub_x24_x23_x19 = 0xcb1302f8                             # sub x24, x23, x19
-    subs_x23_x23_x19 = 0xeb1302f7                            # subs x23, x23, x19
+    lsr_chunks = 0xd34efc00 | (r_rem << 5) | r_chunks                # lsr xChunks, xRem, #14
+    cmp_batch = 0xf100001f | (batch << 10) | (r_chunks << 5)         # cmp xChunks, #512
+    bls_skip_mov = 0x54000049                                        # b.ls +8
+    mov_batch = 0x52800000 | (batch << 5) | r_chunks                 # mov wChunks, #512
+    sub_rem = 0xcb000000 | (r_done << 16) | (r_total << 5) | r_rem   # sub xRem, xTotal, xDone
+    subs_total = 0xeb000000 | (r_done << 16) | (r_total << 5) | r_total  # subs xTotal, xTotal, xDone
+
+    ctx.site(cap_site, struct.pack('<I', lsr_chunks).hex())
+    ctx.site(loop_entry, f['loop_word'])
+    ctx.site(next_site, struct.pack('<I', subs_total).hex())
 
     # Cap the initial batch size before deciding between 0, 1, or parallel chunks.
     cap_stub = ctx.here()
-    ctx.emit(lsr_x26_x24_14)
-    ctx.emit(cmp_x26_batch)
+    ctx.emit(lsr_chunks)
+    ctx.emit(cmp_batch)
     ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
+    ctx.emit(mov_batch)
     ctx.emit(nso_asm.B(ctx.here(), cap_site + 4))
 
     # After draining a batch, loop while at least one full 16 KiB chunk remains.
     next_stub = ctx.here()
-    ctx.emit(sub_x24_x23_x19)
-    ctx.emit(lsr_x26_x24_14)
+    ctx.emit(sub_rem)
+    ctx.emit(lsr_chunks)
     cbz_at = ctx.here()
-    ctx.emit(0xb4000000 | (5 << 5) | 26)  # cbz x26, +20 (done)
-    ctx.emit(cmp_x26_batch)
+    ctx.emit(0xb4000000 | (5 << 5) | r_chunks)  # cbz xChunks, +20 (done)
+    ctx.emit(cmp_batch)
     ctx.emit(bls_skip_mov)
-    ctx.emit(mov_w26_batch)
+    ctx.emit(mov_batch)
     ctx.emit(nso_asm.B(ctx.here(), loop_entry))
     assert ctx.here() == cbz_at + 20
-    ctx.emit(subs_x23_x23_x19)
+    ctx.emit(subs_total)
     ctx.emit(nso_asm.B(ctx.here(), next_site + 4))
 
     ctx.put(cap_site, [nso_asm.B(cap_site, cap_stub)], 'KTGL: cap parallel CInflateTask batch to 512 chunks')
@@ -2609,33 +3004,382 @@ def gsys_model_cmd_pool_round(ctx):
             'gsys::ModelResource::create: round one-shot command pool request to pool size to avoid unused GPUMemMgr free-list metadata')
 
 
-def find_idtech_adaptive_present(fn):
-    module = fn.module
-    clock = module.locate(0xa88, ['23fc73b11f406acc55ed8f4d23e6f6de8301da3a8eeb1ea7fb6b4debc7dc0601'])
-    getter = module.locate(0x30, ['4511499b7c620e17d9ab4427b66705f94cc46cb6b78648ac8f52c9c947dee319'])
-    # The clock uses the session getter's translated state 6 for live play.
-    # Read its table so the renderer can check that same state without a call.
-    page_word, low = struct.unpack_from('<II', module.image, getter + 0xc)
-    page = adrp(page_word, getter + 0xc)
-    if page is None or page[0] != 9 or low & 0xffc003ff != 0x91000129:
-        raise MatchError('id Tech session-state table load does not match')
-    table = page[1] + ((low >> 10) & 0xfff)
-    if not module.text_end <= table <= len(module.image) - 21 * 4:
+def _idtech_find_all_cstrs(img, text_end, text):
+    needle = b'\0' + text + b'\0'
+    out, pos = [], text_end
+    while True:
+        i = img.find(needle, pos)
+        if i < 0:
+            return out
+        out.append(i + 1)
+        pos = i + 1
+
+
+def _idtech_find_adrp_add_refs(ws, target_vas):
+    """[(adrp_idx, add_idx, dst_reg, target_va)] for every adrp+add pair in ws resolving to any VA in target_vas."""
+    pages = {}
+    for va in target_vas:
+        pages.setdefault(va & ~0xfff, set()).add(va & 0xfff)
+    hits = []
+    n = len(ws)
+    for i, w in enumerate(ws):
+        if (w & 0x9f000000) != 0x90000000:
+            continue
+        p = adrp(w, i * 4)
+        if p is None or p[1] not in pages:
+            continue
+        rd = w & 31
+        los = pages[p[1]]
+        for j in range(i + 1, min(i + 10, n)):
+            u = ws[j]
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd:
+                lo = (u >> 10) & 0xfff
+                if lo in los:
+                    hits.append((i, j, u & 31, p[1] + lo))
+                break
+            if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                break
+    return hits
+
+
+def _idtech_find_cvar_got(module, cvar_name):
+    """Resolve an id Tech 6 CVar's GOT slot VA from its idCVar(this, name, ...) constructor call."""
+    vas = _idtech_find_all_cstrs(module.image, module.text_end, cvar_name)
+    if not vas:
+        raise MatchError(f'id Tech CVar string {cvar_name.decode("ascii")!r} not found')
+    ws = module.text
+    n = len(ws)
+    gots = set()
+    for adrp_i, add_i, name_reg, _ in _idtech_find_adrp_add_refs(ws, vas):
+        if name_reg != 1:  # idCVar::idCVar(x0=this, x1=name, ...)
+            continue
+        # Find the constructor's `this` register (direct x0 or `mov x0, xObj` before the constructor bl).
+        lo_i = max(0, adrp_i - 8)
+        for k in range(adrp_i - 1, lo_i - 1, -1):
+            if (ws[k] & 0xfc000000) == 0x94000000:
+                lo_i = k + 1
+                break
+        hi_i = min(n, add_i + 14)
+        for k in range(add_i + 1, hi_i):
+            if (ws[k] & 0xfc000000) == 0x94000000:
+                hi_i = k
+                break
+        obj_reg = 0
+        for k in range(add_i + 1, hi_i):
+            u = ws[k]
+            if (u & 0xffe0ffe0) == 0xaa0003e0 and (u & 31) == 0:  # mov x0, xObj
+                obj_reg = (u >> 16) & 31
+                break
+        # Locate the GOT load `adrp xP, page; ... ldr xObj, [xP, #lo]` in [lo_i, hi_i).
+        for k in range(lo_i, hi_i):
+            wk = ws[k]
+            if (wk & 0x9f000000) != 0x90000000:
+                continue
+            p = adrp(wk, k * 4)
+            if p is None:
+                continue
+            rp = wk & 31
+            for m in range(k + 1, min(k + 8, hi_i)):
+                um = ws[m]
+                if (um & 0xffc003ff) == (0xf9400000 | (rp << 5) | obj_reg):
+                    gots.add(p[1] + ((um >> 10) & 0xfff) * 8)
+                    break
+    if len(gots) != 1:
+        raise MatchError(f'expected 1 GOT slot for id Tech CVar {cvar_name.decode("ascii")!r}, found {len(gots)}')
+    return gots.pop()
+
+
+def _idtech_got_load_sites(ws, starts, functions, got_va):
+    """{fn_start: [(adrp_idx, ldr_idx, dst_reg), ...]} for every adrp+ldr loading got_va inside an unwind function."""
+    page, lo = got_va & ~0xfff, got_va & 0xfff
+    if lo & 7:
+        return {}
+    imm_bits = (lo // 8) << 10
+    out = {}
+    n = len(ws)
+    for i, w in enumerate(ws):
+        if (w & 0x9f000000) != 0x90000000:
+            continue
+        p = adrp(w, i * 4)
+        if p is None or p[1] != page:
+            continue
+        rp = w & 31
+        for j in range(i + 1, min(i + 8, n)):
+            u = ws[j]
+            if (u & 0xffffffe0) == (0xf9400000 | imm_bits | (rp << 5)):
+                pos = bisect.bisect_right(starts, i * 4) - 1
+                if pos >= 0 and starts[pos] <= i * 4 < functions[starts[pos]]:
+                    out.setdefault(starts[pos], []).append((i, j, u & 31))
+                break
+            if _relative(u) or u in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff):
+                break
+    return out
+
+
+def _idtech_parse_got_load(ws, base_idx, start_k, end_k):
+    """Find the first adrp+ldr 64-bit GOT load in [start_k, end_k) (fn-relative), returning (adrp_k, ldr_k, dst_reg, got_va) or None."""
+    for k in range(start_k, end_k):
+        wk = ws[k]
+        if (wk & 0x9f000000) != 0x90000000:
+            continue
+        p = adrp(wk, (base_idx + k) * 4)
+        if p is None:
+            continue
+        rp = wk & 31
+        for m in range(k + 1, min(k + 6, end_k)):
+            um = ws[m]
+            if (um & 0xffc003e0) == (0xf9400000 | (rp << 5)):
+                return k, m, um & 31, p[1] + ((um >> 10) & 0xfff) * 8
+    return None
+
+
+def _locate_idtech_session_getter(module, starts):
+    """Locate idSessionLocal::GetState via its diagnostic string and parse its state-translation table."""
+    vas = _idtech_find_all_cstrs(module.image, module.text_end, b'GetState: Unknown state in idSessionLocal')
+    if len(vas) != 1:
+        raise MatchError(f'expected 1 idSessionLocal::GetState diagnostic string, found {len(vas)}')
+    refs = _idtech_find_adrp_add_refs(module.text, vas)
+    if len(refs) != 1:
+        raise MatchError(f'expected 1 idSessionLocal::GetState reference, found {len(refs)}')
+    err_adrp_abs = refs[0][0]
+    pos = bisect.bisect_right(starts, err_adrp_abs * 4) - 1
+    if pos < 0 or not (starts[pos] <= err_adrp_abs * 4 < module.functions[starts[pos]]):
+        raise MatchError('idSessionLocal::GetState reference is outside unwind functions')
+    fn_start = starts[pos]
+    fn_end = module.functions[fn_start]
+    fws = module.text[fn_start // 4:fn_end // 4]
+    if len(fws) < 7 or len(fws) > 32:
+        raise MatchError(f'unexpected idSessionLocal::GetState size {fn_end - fn_start:#x}')
+    w0, w1, w2 = fws[0], fws[1], fws[2]
+    # ldrsw xIdx, [x0, #state_off] (0xb9800000) or ldr wIdx, [x0, #state_off] (0xb9400000)
+    if (w0 & 0xff8003e0) != 0xb9400000 and (w0 & 0xffc003e0) != 0xb9800000:
+        raise MatchError('idSessionLocal::GetState lacks raw-state load from [x0, #off]')
+    r_idx = w0 & 31
+    state_off = ((w0 >> 10) & 0xfff) * 4
+    if (w1 & 0xffc003ff) != (0x7100001f | (r_idx << 5)):  # cmp wIdx, #table_len
+        raise MatchError('idSessionLocal::GetState lacks table bounds cmp')
+    table_len = (w1 >> 10) & 0xfff
+    if table_len < 7 or (w2 & 0xff00001f) != 0x54000002:  # b.hs err_path
+        raise MatchError('idSessionLocal::GetState lacks b.hs bounds branch')
+    p = adrp(fws[3], fn_start + 12)
+    if p is None or (fws[4] & 0xffc003e0) != (0x91000000 | (p[0] << 5)):
+        raise MatchError('idSessionLocal::GetState table address load does not match')
+    r_tbl = fws[4] & 31
+    table = p[1] + ((fws[4] >> 10) & 0xfff)
+    # ldr w0, [xTbl, xIdx, lsl #2]; ret
+    if fws[5] != (0xb8607800 | (r_idx << 16) | (r_tbl << 5)) or fws[6] != 0xd65f03c0:
+        raise MatchError('idSessionLocal::GetState table lookup / ret does not match')
+    if not module.text_end <= table <= len(module.image) - table_len * 4:
         raise MatchError('id Tech session-state table is outside the data segments')
-    states = struct.unpack_from('<21I', module.image, table)
+    states = struct.unpack_from(f'<{table_len}I', module.image, table)
     if states.count(6) != 1:
         raise MatchError('id Tech session-state table has no unique live-play state')
-    return states.index(6), {'clock': clock, 'session getter': getter}
+    return fn_start, state_off, states.index(6)
+
+
+def _locate_idtech_adaptive_present(module):
+    """Locate DOOM (2016) / id Tech 6 presenter, clock guard contract, and session getter structurally."""
+    starts = sorted(module.functions)
+    ws = module.text
+
+    getter, state_off, live_play = _locate_idtech_session_getter(module, starts)
+    swap_got = _idtech_find_cvar_got(module, b'r_swapInterval')
+    fixed_tic_got = _idtech_find_cvar_got(module, b'com_fixedTic')
+    adaptive_tick_got = _idtech_find_cvar_got(module, b'com_adaptiveTick')
+    immediate_got = _idtech_find_cvar_got(module, b'com_adaptiveTickImmediateMode')
+
+    # 1. Derive (session_got, timing_got, vtable_off, timing_flag_off, cvar_val_off) from the clock guard chain.
+    fixed_users = _idtech_got_load_sites(ws, starts, module.functions, fixed_tic_got)
+    adapt_users = _idtech_got_load_sites(ws, starts, module.functions, adaptive_tick_got)
+    imm_users = _idtech_got_load_sites(ws, starts, module.functions, immediate_got)
+    clock_cands = sorted(set(fixed_users) & set(adapt_users) & set(imm_users))
+    clock_contracts = {}
+    for fn_start in clock_cands:
+        fn_end = module.functions[fn_start]
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        for adrp_abs, ldr_abs, r_fix in fixed_users[fn_start]:
+            k0 = ldr_abs - base_i
+            # Find ldr w*, [xFix, #cvar_val_off]; cbz w*, ...
+            cvar_val_off = cbz1_k = None
+            for k in range(k0 + 1, min(len(fws) - 1, k0 + 5)):
+                u = fws[k]
+                if (u & 0xffc003e0) == (0xb9400000 | (r_fix << 5)):
+                    r_val = u & 31
+                    if (fws[k + 1] & 0xff00001f) == (0x34000000 | r_val):
+                        cvar_val_off, cbz1_k = ((u >> 10) & 0xfff) * 4, k + 1
+                        break
+            if cvar_val_off is None or cbz1_k is None:
+                continue
+            # Next: load adaptive_tick_got -> ldr w*, [xAd, #cvar_val_off]; cbz w*, ...
+            ad_load = _idtech_parse_got_load(fws, base_i, cbz1_k + 1, min(len(fws), cbz1_k + 6))
+            if ad_load is None or ad_load[3] != adaptive_tick_got:
+                continue
+            _, ad_ldr_k, r_ad, _ = ad_load
+            if ad_ldr_k + 2 >= len(fws):
+                continue
+            u_ad = fws[ad_ldr_k + 1]
+            if (u_ad & 0xffffffe0) != (0xb9400000 | ((cvar_val_off // 4) << 10) | (r_ad << 5)):
+                continue
+            r_adval = u_ad & 31
+            if (fws[ad_ldr_k + 2] & 0xff00001f) != (0x34000000 | r_adval):
+                continue
+            cbz2_k = ad_ldr_k + 2
+            # Next: load session_got -> ldr x0, [xS]; ldr xVt, [x0]; ldr xFn, [xVt, #vtable_off]; blr xFn; cmp w0, #6; b.ne
+            sess_load = _idtech_parse_got_load(fws, base_i, cbz2_k + 1, min(len(fws), cbz2_k + 6))
+            if sess_load is None or sess_load[1] + 6 >= len(fws):
+                continue
+            _, s_k, r_s, session_got = sess_load
+            if fws[s_k + 1] != (0xf9400000 | (r_s << 5)):  # ldr x0, [xS]
+                continue
+            w_vt, w_fn, w_blr, w_cmp, w_bne = fws[s_k + 2:s_k + 7]
+            if (w_vt & 0xffffffe0) != 0xf9400000:  # ldr xVt, [x0]
+                continue
+            r_vt = w_vt & 31
+            if (w_fn & 0xffc003e0) != (0xf9400000 | (r_vt << 5)):  # ldr xFn, [xVt, #vtable_off]
+                continue
+            r_fn = w_fn & 31
+            vtable_off = ((w_fn >> 10) & 0xfff) * 8
+            if w_blr != (0xd63f0000 | (r_fn << 5)) or w_cmp != 0x7100181f or (w_bne & 0xff00001f) != 0x54000001:
+                continue
+            # Next: load timing_got -> ldr xT, [xTm]; ldrb w*, [xT, #timing_flag_off]; cbz w*, ...
+            tm_load = _idtech_parse_got_load(fws, base_i, s_k + 7, min(len(fws), s_k + 12))
+            if tm_load is None or tm_load[1] + 3 >= len(fws):
+                continue
+            _, t_k, r_tm, timing_got = tm_load
+            w_tptr, w_tflg, w_tcbz = fws[t_k + 1:t_k + 4]
+            if (w_tptr & 0xffffffe0) != (0xf9400000 | (r_tm << 5)):  # ldr xT, [xTm]
+                continue
+            r_tptr = w_tptr & 31
+            if (w_tflg & 0xffc003e0) != (0x39400000 | (r_tptr << 5)):  # ldrb w*, [xT, #timing_flag_off]
+                continue
+            r_tflg = w_tflg & 31
+            timing_flag_off = (w_tflg >> 10) & 0xfff
+            if (w_tcbz & 0xff00001f) != (0x34000000 | r_tflg):
+                continue
+            contract = (session_got, timing_got, vtable_off, timing_flag_off, cvar_val_off)
+            clock_contracts.setdefault(contract, []).append((fn_end - fn_start, fn_start))
+    if len(clock_contracts) != 1:
+        raise MatchError(f'expected 1 unique id Tech adaptive clock contract, found {len(clock_contracts)}')
+    (session_got, timing_got, vtable_off, timing_flag_off, cvar_val_off), clocks = next(iter(clock_contracts.items()))
+    clock_start = max(clocks)[1]
+
+    # 2. Locate the unique presenter reading r_swapInterval and applying the two-refresh floor before NVN present interval.
+    swap_users = _idtech_got_load_sites(ws, starts, module.functions, swap_got)
+    pres_hits = []
+    for fn_start, sites in swap_users.items():
+        fn_end = module.functions[fn_start]
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        fn = Function(module, fn_start, [])
+        targets = fn.branch_targets()
+        ops = None
+        for _, ldr_abs, r_cvar in sites:
+            k = ldr_abs - base_i
+            if k + 6 >= len(fws):
+                continue
+            w_req = fws[k + 1]
+            if (w_req & 0xffffffe0) != (0xb9400000 | ((cvar_val_off // 4) << 10) | (r_cvar << 5)):
+                continue
+            r_req = w_req & 31
+            w_tst, w_mov2, w_csel1, w_cmp, w_csel2 = fws[k + 2:k + 7]
+            if (w_tst & 0xfffffc1f) != 0x7200001f:  # tst wFlag, #1
+                continue
+            r_flag = (w_tst >> 5) & 31
+            if r_flag == r_req or r_flag == 31:
+                continue
+            if (w_mov2 & 0xffffffe0) not in (0x321f03e0, 0x52800040):  # mov wFloor, #2
+                continue
+            r_floor = w_mov2 & 31
+            if r_floor in (r_req, r_flag, 31):
+                continue
+            if w_csel1 != (0x1a9f1000 | (r_floor << 5) | r_floor):  # csel wFloor, wFloor, wzr, ne
+                continue
+            if w_cmp != (0x6b00001f | (r_req << 16) | (r_floor << 5)):  # cmp wFloor, wReq
+                continue
+            if (w_csel2 & 0xffffffe0) != (0x1a80c000 | (r_req << 16) | (r_floor << 5)):  # csel wOut, wFloor, wReq, gt
+                continue
+            r_out = w_csel2 & 31
+            site_k = k + 3
+            if any(fn_start + j * 4 in targets for j in range(k + 2, k + 7)):
+                continue
+            # Confirm GetPresentInterval (blr) -> cmp w0, wOut -> b.eq -> SetPresentInterval (mov w1, wOut; blr).
+            tail = fws[k + 7:min(len(fws), k + 26)]
+            cmp_out = 0x6b00001f | (r_out << 16)
+            mov_w1 = 0x2a0003e1 | (r_out << 16)
+            blr_idxs = [j for j, u in enumerate(tail) if (u & 0xfffffc1f) == 0xd63f0000]
+            if len(blr_idxs) < 2:
+                continue
+            b1, b2 = blr_idxs[0], blr_idxs[1]
+            if b1 + 2 >= b2 or tail[b1 + 1] != cmp_out or (tail[b1 + 2] & 0xff00001f) != 0x54000000:
+                continue
+            if mov_w1 not in tail[b1 + 3:b2]:
+                continue
+            if ops is None:
+                ops = fn._decoded()
+            # Choose 3 caller-saved scratch registers verified dead at site_k (prefer x10, x11, x12 for DOOM 1.4.1 parity).
+            scratch = [
+                r for r in (10, 11, 12, 13, 14, 15, 16, 17, 8, 9)
+                if r not in (r_floor, r_req, r_flag) and _ktgl_reg_dead_at(fn, ops, site_k, r)
+            ][:3]
+            if len(scratch) < 3:
+                continue
+            pres_hits.append((fn_start, {
+                'site_off': site_k * 4,
+                'orig_word': struct.pack('<I', w_mov2).hex(),
+                'tst_word': int(w_tst),
+                'r_floor': r_floor,
+                'r_req': r_req,
+                'r_flag': r_flag,
+                'scratch': tuple(scratch),
+                'fixed_tic': fixed_tic_got,
+                'adaptive_tick': adaptive_tick_got,
+                'session': session_got,
+                'timing': timing_got,
+                'cvar_val_off': cvar_val_off,
+                'timing_flag_off': timing_flag_off,
+                'vtable_off': vtable_off,
+                'state_off': state_off,
+                'live_play': live_play,
+            }))
+    if len(pres_hits) != 1:
+        raise MatchError(f'expected 1 id Tech adaptive present site, found {len(pres_hits)}')
+    pres_start, found = pres_hits[0]
+    return pres_start, found, {'clock': clock_start, 'session getter': getter}
 
 
 def idtech_adaptive_present(ctx):
     clock, getter = ctx.others['clock'], ctx.others['session getter']
-    fixed_tic = ctx.address(clock + 0x11c)
-    adaptive_tick = ctx.address(clock + 0x130)
-    session = ctx.address(clock + 0x140)
-    timing = ctx.address(clock + 0x160)
-    site = ctx.base + 0xf4
-    ctx.site(site, 'e8031f32')  # mov w8, #2, the present floor after tst w20, #1
+    f = ctx.found
+    if isinstance(f, dict):
+        fixed_tic = f['fixed_tic']
+        adaptive_tick = f['adaptive_tick']
+        session = f['session']
+        timing = f['timing']
+        site = ctx.base + f['site_off']
+        orig_word = f['orig_word']
+        tst_word = f['tst_word']
+        r_floor, r_req = f['r_floor'], f['r_req']
+        s0, s1, s2 = f['scratch']
+        cvar_val_off = f['cvar_val_off']
+        timing_flag_off = f['timing_flag_off']
+        vtable_off = f['vtable_off']
+        state_off = f['state_off']
+        live_play = f['live_play']
+    else:
+        fixed_tic = ctx.address(clock + 0x11c)
+        adaptive_tick = ctx.address(clock + 0x130)
+        session = ctx.address(clock + 0x140)
+        timing = ctx.address(clock + 0x160)
+        site = ctx.base + 0xf4
+        orig_word = 'e8031f32'  # mov w8, #2, the present floor after tst w20, #1
+        tst_word = 0x7200029f
+        r_floor, r_req = 8, 9
+        s0, s1, s2 = 10, 11, 12
+        cvar_val_off, timing_flag_off, vtable_off, state_off = 0x30, 0x24, 0x60, 0xf0
+        live_play = f
+
+    ctx.site(site, orig_word)
     start = ctx.here()
     words, branches = [], []
 
@@ -2644,33 +3388,40 @@ def idtech_adaptive_present(ctx):
         words.append(0)
 
     def load_got(address):
-        words.append(nso_asm.ADRP(10, start + 4 * len(words), address))
-        words.append(nso_asm.LDRX(10, 10, (address & 0xfff) // 8))
+        words.append(nso_asm.ADRP(s0, start + 4 * len(words), address))
+        words.append(nso_asm.LDRX(s0, s0, (address & 0xfff) // 8))
 
-    words.append(0x52800048)  # mov w8, #2, the original floor
+    words.append(0x52800040 | r_floor)  # mov wFloor, #2, the original floor
     keep_floor_if(0)  # EQ from the original tst: the floor is already off
-    words.append(0x7100053f)  # cmp w9, #1, the requested r_swapInterval
+    words.append(0x7100041f | (r_req << 5))  # cmp wReq, #1, the requested r_swapInterval
     keep_floor_if(1)  # NE
     for setting in (fixed_tic, adaptive_tick):
         load_got(setting)
-        words.extend((0xb940314a, 0x7100015f))  # ldr w10, [x10, #0x30]; cmp w10, #0
+        words.extend((
+            0xb9400000 | ((cvar_val_off // 4) << 10) | (s0 << 5) | s0,  # ldr wS0, [xS0, #cvar_val_off]
+            0x7100001f | (s0 << 5),                                     # cmp wS0, #0
+        ))
         keep_floor_if(0)
     load_got(timing)
-    words.extend((nso_asm.LDRX(10, 10), 0x3940914a, 0x7100015f))  # clock pointer, adaptive flag at +0x24
+    words.extend((
+        nso_asm.LDRX(s0, s0),
+        0x39400000 | (timing_flag_off << 10) | (s0 << 5) | s0,          # ldrb wS0, [xS0, #timing_flag_off]
+        0x7100001f | (s0 << 5),                                         # cmp wS0, #0
+    ))
     keep_floor_if(0)
     load_got(session)
-    words.extend((nso_asm.LDRX(10, 10), 0xf100015f))  # cmp x10, #0
+    words.extend((nso_asm.LDRX(s0, s0), 0xf100001f | (s0 << 5)))        # cmp xS0, #0
     keep_floor_if(0)
-    words.extend((nso_asm.LDRX(11, 10), nso_asm.LDRX(11, 11, 0x60 // 8)))
-    words.append(nso_asm.ADRP(12, start + 4 * len(words), getter))
-    words.extend((nso_asm.ADDI(12, 12, getter & 0xfff), nso_asm.CMPR(11, 12)))
+    words.extend((nso_asm.LDRX(s1, s0), nso_asm.LDRX(s1, s1, vtable_off // 8)))
+    words.append(nso_asm.ADRP(s2, start + 4 * len(words), getter))
+    words.extend((nso_asm.ADDI(s2, s2, getter & 0xfff), nso_asm.CMPR(s1, s2)))
     keep_floor_if(1)  # only the verified getter uses this field and table
-    words.append(0xb940f14a)  # ldr w10, [x10, #0xf0], the session's raw state
-    words.append(0x7100015f | (ctx.found << 10))  # cmp w10, #live_play
+    words.append(0xb9400000 | ((state_off // 4) << 10) | (s0 << 5) | s0)  # ldr wS0, [xS0, #state_off]
+    words.append(0x7100001f | (live_play << 10) | (s0 << 5))              # cmp wS0, #live_play
     keep_floor_if(1)
-    words.append(0x52800008)  # mov w8, #0: let the native one-refresh request through
+    words.append(0x52800000 | r_floor)  # mov wFloor, #0: let the native one-refresh request through
     done = start + 4 * len(words)
-    words.extend((0x7200029f, nso_asm.B(done + 4, site + 4)))  # restore tst w20, #1 and resume at csel
+    words.extend((tst_word, nso_asm.B(done + 4, site + 4)))  # restore tst wFlag, #1 and resume at csel
     for index, condition in branches:
         words[index] = nso_asm.BEQ(start + 4 * index, done) | condition
     for word in words:
@@ -2678,26 +3429,90 @@ def idtech_adaptive_present(ctx):
     ctx.put(site, [nso_asm.B(site, start)], 'id Tech: honor one refresh only while the gameplay clock is adaptive')
 
 
-def find_idtech_immediate_tick_scale(fn):
-    module = fn.module
-    # Verify the ADRP + LDR s1 at +0x74/+0x78 loads the hardcoded 0.96f scale factor
-    # used in fmadd s0, s0, s1, s2 (total_us = dt_us * 0.96f + residual_us).
-    page_word, load_word = struct.unpack_from('<II', module.image, fn.start + 0x74)
-    page = adrp(page_word, fn.start + 0x74)
-    if page is None or page[0] != 8 or load_word & 0xffc003ff != 0xbd400101:
-        raise MatchError('id Tech immediate adaptive tick scale load does not match')
-    literal = page[1] + ((load_word >> 10) & 0xfff) * 4
-    if not module.text_end <= literal <= len(module.image) - 4:
-        raise MatchError('id Tech immediate adaptive tick scale literal is outside the data segments')
-    if struct.unpack_from('<I', module.image, literal)[0] != 0x3f75c290:  # 0.96f
-        raise MatchError('id Tech immediate adaptive tick scale literal is not 0.96f')
-    return load_word.to_bytes(4, 'little').hex()
+def _locate_idtech_immediate_tick_scale(module):
+    """Locate id Tech 6's immediate adaptive ticker and its hardcoded 0.96f scale load structurally."""
+    starts = sorted(module.functions)
+    ws = module.text
+    max_hz_got = _idtech_find_cvar_got(module, b'com_adaptiveTickMaxHz')
+    users = _idtech_got_load_sites(ws, starts, module.functions, max_hz_got)
+    hits = []
+    for fn_start in users:
+        fn_end = module.functions[fn_start]
+        if fn_end - fn_start > 0x400:
+            continue
+        base_i = fn_start // 4
+        fws = ws[base_i:fn_end // 4]
+        # Confirm 1,000,000 us constant (0x000f4240) built via mov/movk + udiv (microsecond immediate ticker).
+        us_regs = set()
+        for k, u in enumerate(fws):
+            if (u & 0xffffffe0) == 0x52884800:  # mov wR, #0x4240
+                r = u & 31
+                if any(v == (0x72a001e0 | r) for v in fws[k + 1:min(len(fws), k + 6)]):  # movk wR, #0xf, lsl #16
+                    us_regs.add(r)
+            elif (u & 0xffffffe0) == 0x52a001e0:  # mov wR, #0xf0000
+                r = u & 31
+                if any(v == (0x72884800 | r) for v in fws[k + 1:min(len(fws), k + 6)]):  # movk wR, #0x4240
+                    us_regs.add(r)
+        if not any((u & 0xffe0fc00) == 0x9ac00800 and ((u >> 5) & 31) in us_regs for u in fws):  # udiv x*, xUs, x*
+            continue
+        # Locate adrp xP, page; ... ldr sScale, [xP, #lo] loading 0.96f (0x3f75c290) into fmadd sOut, sA, sScale, sB -> fcvtzu.
+        fn = Function(module, fn_start, [])
+        targets = fn.branch_targets()
+        fn_hits = []
+        adrp_pages = {}
+        for k, u in enumerate(fws):
+            if fn_start + k * 4 in targets:
+                adrp_pages.clear()
+            if (u & 0x9f000000) == 0x90000000:
+                p = adrp(u, (base_i + k) * 4)
+                if p is not None:
+                    adrp_pages[p[0]] = p[1]
+                continue
+            if (u & 0xffc00000) == 0xbd400000:  # ldr sScale, [xP, #lo]
+                rn = (u >> 5) & 31
+                if rn in adrp_pages:
+                    literal = adrp_pages[rn] + ((u >> 10) & 0xfff) * 4
+                    if (module.text_end <= literal <= len(module.image) - 4
+                            and struct.unpack_from('<I', module.image, literal)[0] == 0x3f75c290):
+                        s_reg = u & 31
+                        # Verify ucvtf s*, x* precedes and fmadd sOut, ..., s_reg, ... -> fcvtzu x*, sOut follows.
+                        has_ucvtf = any((v & 0xfffffc00) == 0x9e230000 for v in fws[max(0, k - 8):k])
+                        fmadd_k = next((
+                            m for m in range(k + 1, min(len(fws), k + 8))
+                            if (fws[m] & 0xffe08000) == 0x1f000000
+                            and (((fws[m] >> 5) & 31) == s_reg or ((fws[m] >> 16) & 31) == s_reg)
+                        ), None)
+                        if has_ucvtf and fmadd_k is not None:
+                            s_out = fws[fmadd_k] & 31
+                            has_fcvtzu = any(
+                                (v & 0xfffffce0) == (0x9e390000 | (s_out << 5))
+                                for v in fws[fmadd_k + 1:min(len(fws), fmadd_k + 6)]
+                            )
+                            if has_fcvtzu and fn_start + k * 4 not in targets:
+                                fn_hits.append((k * 4, struct.pack('<I', u).hex(), s_reg))
+            # Clear adrp tracking on non-adrp GPR writes to tracked page registers.
+            if (u & 0x1f) in adrp_pages and (u & 0xffc00000) != 0xbd400000:
+                adrp_pages.pop(u & 0x1f, None)
+        if len(fn_hits) == 1:
+            site_off, orig_word, s_reg = fn_hits[0]
+            hits.append((fn_start, {'site_off': site_off, 'orig_word': orig_word, 's_reg': s_reg}))
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 id Tech immediate adaptive tick scale site, found {len(hits)}')
+    return hits[0]
 
 
 def idtech_immediate_tick_scale(ctx):
-    site = ctx.base + 0x78
-    ctx.site(site, ctx.found)
-    ctx.put(site, [0x1e2e1001], 'id Tech: replace 0.96f scale with 1.0f in immediate adaptive tick')
+    f = ctx.found
+    if isinstance(f, dict):
+        site = ctx.base + f['site_off']
+        orig_word = f['orig_word']
+        fmov_one = 0x1e2e1000 | f['s_reg']
+    else:
+        site = ctx.base + 0x78
+        orig_word = f
+        fmov_one = 0x1e2e1001
+    ctx.site(site, orig_word)
+    ctx.put(site, [fmov_one], 'id Tech: replace 0.96f scale with 1.0f in immediate adaptive tick')
 
 
 MATCH_STUBS = {'main': [
@@ -2711,16 +3526,26 @@ MATCH_STUBS = {'main': [
          {'clear_off': 0x40c, 'pass0_off': 0x44c, 'test_off': 0x4b8, 'renderer_off': 0xe68, 'barrier_off': 0x70},  # WWZ 1.0.0
      ]},
     {'name': 'id Tech adaptive gameplay present interval',
-     'size': 0x224,
-     'fingerprints': ['ac7d0bf422079b7b8ce6631b4955f074c6ff285092042e388288ce626b3f8c08'],
-     'find': find_idtech_adaptive_present, 'stub': idtech_adaptive_present,
+     'anchor': 'id Tech 6 CVar GOTs (r_swapInterval, com_fixedTic, com_adaptiveTick) and idSessionLocal::GetState',
+     'locate': _locate_idtech_adaptive_present,
+     'stub': idtech_adaptive_present,
      'others': ['clock', 'session getter'],
-     'reviewed': [('DOOM (2016) 1.4.1', 0x1c06590)]},
+     'reviewed': [
+         {
+             'site_off': 0xf4, 'orig_word': 'e8031f32', 'tst_word': 0x7200029f,
+             'r_floor': 8, 'r_req': 9, 'r_flag': 20, 'scratch': (10, 11, 12),
+             'fixed_tic': 0x4882c78, 'adaptive_tick': 0x48817d8, 'session': 0x487c830, 'timing': 0x487cad0,
+             'cvar_val_off': 0x30, 'timing_flag_off': 0x24, 'vtable_off': 0x60, 'state_off': 0xf0, 'live_play': 20,
+         },  # DOOM (2016) 1.4.1
+     ]},
     {'name': 'id Tech immediate adaptive tick scale',
-     'size': 0x13c,
-     'fingerprints': ['fec02993d9aba989016a7362ba0123f871c471e665c7fced46a842460a841b29'],
-     'find': find_idtech_immediate_tick_scale, 'stub': idtech_immediate_tick_scale,
-     'reviewed': [('DOOM (2016) 1.4.1', 0x1ecea00)]},
+     'anchor': 'id Tech 6 com_adaptiveTickMaxHz microsecond immediate ticker and 0.96f fmadd literal',
+     'locate': _locate_idtech_immediate_tick_scale,
+     'stub': idtech_immediate_tick_scale,
+     'reviewed': [
+         {'site_off': 0x78, 'orig_word': '013d4ebd', 's_reg': 1},  # DOOM (2016) 1.4.1
+         {'site_off': 0xac, 'orig_word': '22194bbd', 's_reg': 2},  # DOOM (2016) 1.0
+     ]},
     {'name': 'gsys ModelResource command pool request rounded to backing pool size',
      'anchor': 'gsys::ModelResource::create +0x203 align-4 command-pool alloc -> GPUMemBlockBase::allocImpl -> agl::GPUMemMgr::alloc',
      'locate': _locate_gsys_model_cmd_pool,
@@ -2730,9 +3555,12 @@ MATCH_STUBS = {'main': [
          {'site_off': 0xc1c, 'src_reg': 8, 'adrp_off': 0x2c, 'ldr_off': 0x34, 'flags_off': 0x80, 'min_pool_off': 0x78},  # BotW 1.9.0
      ]},
     {'name': 'KTGL compressed stream parallel inflate batching',
-     'size': 0x3b8,
-     'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
-     'stub': ktgl_batch_inflate_tasks},
+     'anchor': 'KTGL unbatched 16 KiB parallel compressed-stream inflate reader',
+     'locate': _locate_ktgl_batch_inflate_tasks,
+     'stub': ktgl_batch_inflate_tasks,
+     'reviewed': [
+         {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
+     ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
      'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes and task runner',
      'locate': _locate_hal_basil_init,
