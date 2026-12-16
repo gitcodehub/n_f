@@ -243,7 +243,16 @@ static id<MTLResidencySet> g_res, g_snap_res;   // g_snap_res: the present snaps
 typedef struct { CFTypeRef o; int add; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken before g_res_mu, never inside it
-static _Atomic uint64_t g_res_alloc_bytes;   // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
+static _Atomic uint64_t g_res_alloc_bytes;       // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
+static _Atomic uint64_t g_snap_res_alloc_bytes;  // last committed g_snap_res.allocatedSize (safe to read outside g_res_commit_mu)
+static inline uint64_t res_alloc_bytes_total(void) {
+    return atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) + atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+}
+static void snap_res_note(char *buf, size_t n) {
+    uint64_t sb = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
+    if (sb) snprintf(buf, n, " (+%.1f MB snapshots)", sb / 1048576.0);
+    else buf[0] = 0;
+}
 // Residency by command buffer (PR #2715). No residency set is attached to a queue: every command buffer names the host's sets itself, a Metal 4 one in cb_end just before its end (a
 // begin drops a command buffer's sets), a classic one in cl_cb when it is made, the present's also its drawable's layer set. With g_res attached to both queues instead, as it was,
 // Ocarina of Time with guest files on fell in about half its launches into a state where the driver wired memory 53,000-93,000 times a second (IOGPUScheduler::freeToWireSysMemory
@@ -877,9 +886,10 @@ static void mem_pressure_event(int lv) {   // lv: 0 normal, 1 warn, 2 critical (
 #if TARGET_OS_IPHONE
     snprintf(room, sizeof room, "%llu MB", (unsigned long long)(os_proc_available_memory() >> 20));
 #endif
+    char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
     int act = lv && mp_act_level() && lv >= mp_act_level();
-    MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), room,
+    MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB%s; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, room,
          act ? "trimming at the next submission" : lv ? "no trim at this level here" : "");
     if (act) { int cur = atomic_load(&g_mp_want); while (lv > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, lv)) {} }
 }
@@ -973,13 +983,26 @@ static void snap_res_add_many(__unsafe_unretained id<MTLAllocation> const *objs,
     pthread_mutex_lock(&g_res_commit_mu);
     int added = 0;
     for (int i = 0; i < n; i++) if (objs[i]) { [g_snap_res addAllocation:objs[i]]; added = 1; }
-    if (added) [g_snap_res commit];
+    if (added) {
+        [g_snap_res commit];
+        atomic_store_explicit(&g_snap_res_alloc_bytes, (uint64_t)g_snap_res.allocatedSize, memory_order_relaxed);
+    }
     pthread_mutex_unlock(&g_res_commit_mu);
 }
 static void snap_res_add(id<MTLAllocation> o) {
     if (!o) return;
     __unsafe_unretained id<MTLAllocation> one = o;
     snap_res_add_many(&one, 1);
+}
+// Hold removed allocations alive in objs until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
+static void snap_res_remove_many(NSArray<id<MTLAllocation>> *objs) {
+    if (!g_snap_res || !objs.count) return;
+    pthread_mutex_lock(&g_res_commit_mu);
+    for (id<MTLAllocation> o in objs) [g_snap_res removeAllocation:o];
+    [g_snap_res commit];
+    atomic_store_explicit(&g_snap_res_alloc_bytes, (uint64_t)g_snap_res.allocatedSize, memory_order_relaxed);
+    pthread_mutex_unlock(&g_res_commit_mu);
+    (void)objs.count;
 }
 static int res_pending(void) { pthread_mutex_lock(&g_res_mu); int n = g_res_qn != 0; pthread_mutex_unlock(&g_res_mu); return n; }
 static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n);
@@ -1020,6 +1043,7 @@ static void res_top_once(NSError *err) {
 void mtl_res_stats(char *out, size_t n) {
     pthread_mutex_lock(&g_res_commit_mu);   // the set's counts, which a commit changes
     unsigned long set_n = g_res ? (unsigned long)g_res.allocationCount : 0ul; double set_mb = g_res ? g_res.allocatedSize / 1048576.0 : 0;
+    double snap_mb = g_snap_res ? g_snap_res.allocatedSize / 1048576.0 : 0;
     pthread_mutex_unlock(&g_res_commit_mu);
     pthread_mutex_lock(&g_res_mu);
     uint64_t tn = 0, tb = 0; for (int k = 0; k < RS_SITES; k++) { tn += g_rs_site[k].n; tb += g_rs_site[k].bytes; }
@@ -1027,6 +1051,7 @@ void mtl_res_stats(char *out, size_t n) {
     for (int i = 0; i < 4 && o < n; i++) { int best = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_site[k].n && (best < 0 || g_rs_site[k].bytes > g_rs_site[best].bytes)) best = k;
         if (best < 0) break; o += snprintf(out + o, n - o, "%sline %d: %llu, %.0f MB", i ? ", " : "", g_rs_site[best].line, (unsigned long long)g_rs_site[best].n, g_rs_site[best].bytes / 1048576.0); g_rs_site[best].n = 0; }
     if (o < n) o += snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, set_n, set_mb);
+    if (snap_mb > 0 && o < n) o += snprintf(out + o, n - o, " (+%.1f MB snapshots)", snap_mb);
     if (o < n) snprintf(out + o, n - o, ", named on %llu command buffers in %.2f ms, longest %.2f ms", (unsigned long long)atomic_exchange(&g_res_names, 0), atomic_exchange(&g_res_name_ns, 0) / 1e6, atomic_exchange(&g_res_name_max, 0) / 1e6);
     { uint64_t ffail = atomic_load(&g_fwire_fail);
       if (g_fwire_n + ffail) { o = strlen(out); if (o < n) snprintf(out + o, n - o, ", file-backed buffers wired before their commit %llu, %.0f MB, %.1f ms (refused %llu)", (unsigned long long)g_fwire_n, g_fwire_bytes / 1048576.0, g_fwire_ns / 1e6, (unsigned long long)ffail); }
@@ -1182,7 +1207,8 @@ static void defer_idle_commit(void) {
 // its 16 hex digits, with or without the route suffix (NvShader keys are "<key>_b"), as dmsh_build.py reads the list. The keys are held in a table, not a list searched per note: a missing
 // shader is noted for every program that asks for it, and a large game's file can hold tens of thousands (Pokopia's map has 131,426). The file is only appended to, each key in one write
 // with O_APPEND, so two hosts of one title cannot interleave a line; a line a stopped host or a full disk left half written is not read as a key and gets its newline before the next one
-typedef struct { const char *env; pthread_mutex_t mu; uint64_t *tab; size_t n, cap; int has0, loaded, torn, warned; } want_list;
+typedef struct { const char *env; pthread_mutex_t mu, append_mu; uint64_t *tab; size_t n, cap; int has0, loaded, torn, warned; } want_list;
+#define WANT_LIST(name) {name, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER}
 static int want_hex(const char *s, uint64_t *out) {   // s starts with 16 hex digits
     uint64_t v = 0;
     for (int i = 0; i < 16; i++) { char c = s[i]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
@@ -1211,7 +1237,12 @@ static void want_note(want_list *w, const char *key) {
         if (f) { while (fgets(line, sizeof line, f)) { size_t l = strcspn(line, "\r\n"); w->torn = !line[l]; if (l == 16 && line[l] && want_hex(line, &v)) want_add(w, v); } fclose(f); }   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a one-time load under the list's lock, which a note needs before it can tell a key is new
         w->loaded = 1;
     }
-    if (want_add(w, k)) {
+    // Prefetch and the draw can miss the same shader. Publish its key before writing so replay never waits for an append
+    // to find a known key. Only new keys serialize on the file, including the repair of a torn line.
+    int fresh = want_add(w, k);
+    pthread_mutex_unlock(&w->mu);
+    if (fresh) {
+        pthread_mutex_lock(&w->append_mu);
         char line[18]; int n = 0;
         if (w->torn) line[n++] = '\n';
         memcpy(line + n, key, 16); n += 16; line[n++] = '\n';
@@ -1223,16 +1254,16 @@ static void want_note(want_list *w, const char *key) {
             if (put > 0) w->torn = 1;
             if (!w->warned) { w->warned = 1; MLOG("[RED] cannot add shader key %.16s to %s: %s", key, path, put < 0 ? strerror(err) : "short write"); }
         }
+        pthread_mutex_unlock(&w->append_mu);
     }
-    pthread_mutex_unlock(&w->mu);
 }
-static want_list g_bf_want = {"DM_NVN_BF_WANT", PTHREAD_MUTEX_INITIALIZER};
+static want_list g_bf_want = WANT_LIST("DM_NVN_BF_WANT");
 void bf_want_note(const char *key) { want_note(&g_bf_want, key); }
 // The shaders the library lacked, kept for the next --seen-shaders build (scripts/build_ipa_from_nsp.py seen_lists). The same two red lines say so, but only in a log: the Mac launcher renames
 // the log at every start and keeps one earlier log, and the run command's tee starts its file again, so a key was gone after two more starts, one of them perhaps only opening the settings
 // window (GitHub issue #1519). Written when the shader is missed, so no later start has to search a log. Only <key> or <key>_b, what those lines name: the geometry routes' libraries
 // (<key>_bg<n>, _bgv, _bl<n>) and rt_library_b are not keys of the shader map. DM_NVN_MISSING_KEYS: the launcher and the partial run command set it, so an iPhone never writes one
-static want_list g_missing_want = {"DM_NVN_MISSING_KEYS", PTHREAD_MUTEX_INITIALIZER};
+static want_list g_missing_want = WANT_LIST("DM_NVN_MISSING_KEYS");
 static void shader_missing_note(const char *key) {
     size_t l = strlen(key);
     if (l == 16 || (l == 18 && !strcmp(key + 16, "_b"))) want_note(&g_missing_want, key);
@@ -6733,7 +6764,7 @@ static void mem_trim(void) {
     int lv = atomic_exchange(&g_mp_want, 0);
     int from_budget = 0;
     if (!lv && mp_act_level()) {
-        int bp = res_budget_pressure(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0);
+        int bp = res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0);
         if (bp >= 2 && (!g_budget_trim_last || g_tu_now < g_budget_trim_last || g_tu_now - g_budget_trim_last >= PKG_SWEEP_DS)) {
             g_budget_trim_last = g_tu_now;
             lv = bp >= 3 ? 2 : 1;
@@ -6778,10 +6809,10 @@ static void mem_trim(void) {
     pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     res_commit();
     atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
-    sys_mem_t m = sys_mem();
-    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
+    sys_mem_t m = sys_mem(); char snap_s[40]; snap_res_note(snap_s, sizeof snap_s);
+    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, placed / heap %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB%s",
          from_budget ? (lv == 2 ? "residency budget critical" : "residency budget") : (lv == 2 ? "critical" : "warn"), rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20));
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s);
 }
 
 // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
@@ -10440,10 +10471,10 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
          (unsigned long long)atomic_load_explicit(&g_lib_data_n, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed) >> 20),
          atomic_load_explicit(&g_msl_img_whole_state, memory_order_relaxed) == 1 ? "sliced" : lib_borrow() ? "borrowed" : "copied",
          (unsigned long long)atomic_load_explicit(&g_lib_data_fails, memory_order_relaxed), (unsigned long long)(atomic_load_explicit(&g_lib_data_fail_bytes, memory_order_relaxed) >> 10), avail);
-    if (sm.ok) { char pl[220]; mem_pressure_said(pl, sizeof pl);
-        MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB; %s", frame,
+    if (sm.ok) { char pl[220], snap_s[40]; mem_pressure_said(pl, sizeof pl); snap_res_note(snap_s, sizeof snap_s);
+        MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB%s; %s", frame,
              (unsigned long long)sm.free, (unsigned long long)sm.wired, (unsigned long long)sm.compressed, (unsigned long long)sm.file, (unsigned long long)sm.purgeable, (unsigned long long)sm.total,
-             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), pl); }
+             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), snap_s, pl); }
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void); unsigned vn; uint64_t vh, vm, vu, tb, tm, tf, tc, tcb;
       mtl_vc_stats(&vn, &vh, &vm, &vu); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb);
       MLOG("texture views by Metal texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu could not be cached); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
@@ -21004,7 +21035,9 @@ int mtl_warm_wait(int timeout_ms) {
 // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
 // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
 void front_progress(const char *title, long done, long total);
+#ifndef FRONT_PROGRESS_DEFINED
 __attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
+#endif
 static int prepare_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_PSO_PREPARE");
@@ -21068,17 +21101,36 @@ static NSArray<WarmTask *> *warm_order(NSArray<WarmTask *> *tasks) {
     free(cnt); free(tag);
     return out;
 }
-static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
-    int workers = prepare_workers();
+typedef struct {
+    long done0, total;
+    uint64_t t0, built0, arch0, reused0, spec0;
+    uint64_t shaders0, rps0, cps0, hits0, comp0;
+    int workers, shown;
+} warm_prog_t;
+static void warm_prog_begin(warm_prog_t *p, long total) {
+    memset(p, 0, sizeof *p);
+    p->done0 = atomic_load(&g_warm_done);
+    p->total = total;
+    p->t0 = bp_now();
+    p->built0 = g_pb_built; p->arch0 = g_pb_archived; p->reused0 = g_pb_reused; p->spec0 = g_pb_spec;
+    p->shaders0 = g_warm_shaders; p->rps0 = g_warm_rps; p->cps0 = g_warm_cps;
+    p->hits0 = atomic_load(&g_warm_arch_hits); p->comp0 = atomic_load(&g_warm_compiled);
+    p->workers = prepare_workers();
+}
+static long warm_prog_done(const warm_prog_t *p) {
+    long done = atomic_load(&g_warm_done) - p->done0;
+    if (done < 0) done = 0;
+    if (done > p->total) done = p->total;
+    return done;
+}
+static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
     NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
     long n = (long)ordered.count;
-    uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
-    arch_batch_begin();
     warm_later_reset();
     atomic_store(&g_warm_defer_on, 1);
     __block _Atomic long next = 0;
     dispatch_group_t g = dispatch_group_create();
-    for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (;;) {
             if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
             WarmLater *wl = warm_later_take(0);
@@ -21089,30 +21141,58 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         }
         for (WarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
     });
-    int shown = 0;
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
         // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
-        uint64_t el = bp_now() - t0; long done = g_warm_done; double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
-        if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
-        if (shown) front_progress("Preparing shaders", g_warm_done, lines);
+        uint64_t el = bp_now() - prog->t0;
+        long done = warm_prog_done(prog);
+        double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
+        if (!prog->shown && el >= 500000000ull && rest >= 3e8) {
+            prog->shown = 1;
+            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
+        }
+        if (prog->shown) front_progress("Preparing shaders", done, prog->total);
     }
     atomic_store(&g_warm_defer_on, 0);
     warm_later_reset();
-    arch_batch_end();
-    if (shown) front_progress(NULL, lines, lines);
+    if (prog->shown) {
+        long done = warm_prog_done(prog);
+        if (done < prog->total) front_progress("Preparing shaders", done, prog->total);
+    }
+}
+static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
+    if (prog->shown) front_progress(NULL, prog->total, prog->total);
     char again[64] = "";   // only a compacting start captures bases again
     if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them captured again for the compaction)", (int)g_compact_bases);
-    long done = atomic_load(&g_warm_done);
+    long done = warm_prog_done(prog);
     char stopped[64] = "";
-    if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, lines);
-    char co_info[96] = "";
-    if (atomic_load(&g_warm_compile_only))
-        snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled",
-                 (unsigned long long)atomic_load(&g_warm_arch_hits), (unsigned long long)atomic_load(&g_warm_compiled));
+    if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, prog->total);
+    char co_info[144] = "";
+    if (atomic_load(&g_warm_compile_only)) {
+        uint64_t hits = cached_lines ? atomic_load(&g_warm_arch_hits) : atomic_load(&g_warm_arch_hits) - prog->hits0;
+        uint64_t comp = cached_lines ? atomic_load(&g_warm_compiled) : atomic_load(&g_warm_compiled) - prog->comp0;
+        if (cached_lines)
+            snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled (%ld lines from cached keys)",
+                     (unsigned long long)hits, (unsigned long long)comp, cached_lines);
+        else
+            snprintf(co_info, sizeof co_info, "; archive compile-only: %llu indexed, %llu compiled",
+                     (unsigned long long)hits, (unsigned long long)comp);
+    }
+    long log_lines = cached_lines + done;
+    uint64_t log_shaders = cached_lines ? g_warm_shaders : g_warm_shaders - prog->shaders0;
+    uint64_t log_rps = cached_lines ? g_warm_rps : g_warm_rps - prog->rps0;
+    uint64_t log_cps = cached_lines ? g_warm_cps : g_warm_cps - prog->cps0;
     MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen %s%s; "
          "bases %llu compiled, %llu from the archive%s, %llu reused; %llu specializations%s",
-         done, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, shown ? "shown" : "not shown", stopped,
-         (unsigned long long)(g_pb_built - built0), (unsigned long long)(g_pb_archived - arch0), again, (unsigned long long)(g_pb_reused - reused0), (unsigned long long)(g_pb_spec - spec0), co_info);
+         log_lines, (unsigned long long)log_shaders, (unsigned long long)log_rps, (unsigned long long)log_cps, (bp_now() - prog->t0) / 1e9, prog->workers, prog->shown ? "shown" : "not shown", stopped,
+         (unsigned long long)(g_pb_built - prog->built0), (unsigned long long)(g_pb_archived - prog->arch0), again, (unsigned long long)(g_pb_reused - prog->reused0), (unsigned long long)(g_pb_spec - prog->spec0), co_info);
+}
+static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
+    warm_prog_t prog;
+    warm_prog_begin(&prog, lines);
+    arch_batch_begin();
+    warm_prepare_run(tasks, &prog);
+    arch_batch_end();
+    warm_prog_end(&prog, 0);
 }
 // Opens newly written archive files into g_arch_ix / g_arch4 / g_arch4p before frame 0, so the session that just ran prepare_prebuild() or compile-only warm_prepare()
 // finds those pipelines without waiting for a restart (and without duplicating them). Called synchronously before frame 0 (no draw or worker runs concurrently, keeping
@@ -21808,6 +21888,14 @@ int mtl_pso_prebuild_tool(void) {
     if (!g_comp4 || !g_arch_cap) { MLOG("[RED] pipeline prebuild: no Metal 4 compiler or pipeline serializer: nothing for the app"); return 2; }
     return pre_bundle_out(g_pre_out, lines);
 }
+@interface WarmScanFile : NSObject {
+    @public
+    NSData *file_hash;
+    NSArray<WarmTask *> *tasks;
+    long lines, skipped;
+    uint32_t skip_stale;
+} @end
+@implementation WarmScanFile @end
 static void warm_start(void) {
     if (g_warm_started++) return;
     const char *manifest_env = getenv("DM_PSO_MANIFEST");
@@ -21841,92 +21929,95 @@ static void warm_start(void) {
         int use_kcache = compile_only && !g_pre_tool && g_arch_dir && warm_keys_env_hash(env_hash);
         NSMutableArray<WarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
         NSMutableArray<WarmKeyRec *> *new_recs = use_kcache ? [NSMutableArray array] : nil;
-        NSMutableArray<NSString *> *scan_paths = nil;
-        NSMutableArray<NSData *> *scan_hashes = nil;
+        NSMutableArray<WarmScanFile *> *scan_files = use_kcache ? [NSMutableArray array] : nil;
         NSMutableArray<NSData *> *cached_na_datas = use_kcache ? [NSMutableArray array] : nil;
-        long cached_lines = 0;
+        long cached_lines = 0, total_lines = 0;
         if (use_kcache) {
             NSMutableArray<WarmKeyRec *> *loaded = warm_keys_load();
-            scan_paths = [NSMutableArray array];
-            scan_hashes = [NSMutableArray array];
             for (NSString *p in paths) {
-                NSData *raw = pso_manifest_read_data(p);
-                if (!raw) { [scan_paths addObject:p]; [scan_hashes addObject:[NSData data]]; continue; }
-                uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
-                WarmKeyRec *match = nil;
-                for (WarmKeyRec *r in loaded)
-                    if (!memcmp(r->env_hash, env_hash, 32) && !memcmp(r->file_hash, fh, 32)) { match = r; break; }
-                if (match && warm_keys_verify_hit(match)) {
-                    cached_lines += match->lines;
-                    g_warm_rps += match->rps; g_warm_cps += match->cps; g_warm_mps += match->mps;
-                    g_warm_skip_fz += match->skip_fz; g_warm_skip_stale += match->skip_stale;
-                    atomic_fetch_add(&g_warm_arch_hits, match->arch_hits);
-                    atomic_fetch_add(&g_warm_done, match->lines);
-                    if (match->non_arch_text.length) [cached_na_datas addObject:match->non_arch_text];
-                    [kept_recs addObject:match];
-                } else {
-                    [scan_paths addObject:p];
-                    [scan_hashes addObject:[NSData dataWithBytes:fh length:32]];
+                @autoreleasepool {
+                    NSData *raw = pso_manifest_read_data(p);
+                    if (!raw) { MLOG("[RED] cannot read prewarm list: %s", p.UTF8String); continue; }
+                    uint8_t fh[32]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, fh);
+                    WarmKeyRec *match = nil;
+                    for (WarmKeyRec *r in loaded)
+                        if (!memcmp(r->env_hash, env_hash, 32) && !memcmp(r->file_hash, fh, 32)) { match = r; break; }
+                    if (match && warm_keys_verify_hit(match)) {
+                        cached_lines += match->lines;
+                        g_warm_rps += match->rps; g_warm_cps += match->cps; g_warm_mps += match->mps;
+                        g_warm_skip_fz += match->skip_fz; g_warm_skip_stale += match->skip_stale;
+                        atomic_fetch_add(&g_warm_arch_hits, match->arch_hits);
+                        atomic_fetch_add(&g_warm_done, match->lines);
+                        if (match->non_arch_text.length) [cached_na_datas addObject:match->non_arch_text];
+                        [kept_recs addObject:match];
+                    } else {
+                        uint64_t st0 = g_warm_skip_stale;
+                        long lines = 0, skipped = 0;
+                        NSArray<WarmTask *> *tasks = warm_parse_datas(@[raw], @[p], cap, &lines, &skipped);
+                        if (lines > 0) {
+                            WarmScanFile *sf = [WarmScanFile new];
+                            sf->file_hash = [NSData dataWithBytes:fh length:32];
+                            sf->tasks = tasks; sf->lines = lines; sf->skipped = skipped;
+                            sf->skip_stale = (uint32_t)(g_warm_skip_stale - st0);
+                            [scan_files addObject:sf];
+                            total_lines += lines;
+                        }
+                    }
                 }
             }
         }
-        if (use_kcache && !scan_paths.count) {
+        if (use_kcache) {
             long na_lines = 0, na_skipped = 0;
-            if (cached_na_datas.count) {
-                NSArray<WarmTask *> *na_tasks = warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped);
-                if (na_lines) warm_prepare(na_tasks, na_lines);
-            }
-            if (!na_lines) {
-                if (cached_lines)
-                    MLOG("pipeline prepare: %ld lines (0 shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen not shown; "
-                         "bases 0 compiled, 0 from the archive, 0 reused; 0 specializations; archive compile-only: %llu indexed, 0 compiled (cached keys)",
-                         cached_lines, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - prep_t0) / 1e9, prepare_workers(),
-                         (unsigned long long)atomic_load(&g_warm_arch_hits));
-                else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
-            }
-        } else if (use_kcache) {
-            int had_any = cached_lines > 0;
-            if (cached_na_datas.count) {
-                long na_lines = 0, na_skipped = 0;
-                NSArray<WarmTask *> *na_tasks = warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped);
-                if (na_lines) { warm_prepare(na_tasks, na_lines); had_any = 1; }
-            }
-            for (NSUInteger pi = 0; pi < scan_paths.count; pi++) {
-                if (atomic_load(&g_warm_stop)) break;
-                NSString *p = scan_paths[pi];
-                NSData *fh = scan_hashes[pi];
-                uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz, st0 = g_warm_skip_stale;
-                uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
-                long lines = 0, skipped = 0;
-                NSArray<WarmTask *> *tasks = warm_parse_cap(@[p], cap, &lines, &skipped);
-                warm_rec_begin();
-                if (lines) { warm_prepare(tasks, lines); had_any = 1; }
-                uint32_t uncacheable = 0, uncaptured = 0, na_lines = 0, na_rps = 0, na_cps = 0;
-                NSData *na_text = nil;
-                NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &na_lines, &na_rps, &na_cps);
-                if (!atomic_load(&g_warm_stop) && fh.length == 32 && lines > 0 && !skipped &&
-                    !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
-                    g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
-                    WarmKeyRec *r = [WarmKeyRec new];
-                    memcpy(r->env_hash, env_hash, 32); memcpy(r->file_hash, fh.bytes, 32);
-                    uint32_t tot_rps = (uint32_t)(g_warm_rps - rps0), tot_cps = (uint32_t)(g_warm_cps - cps0), tot_mps = (uint32_t)(g_warm_mps - mps0);
-                    r->lines = (uint32_t)lines > na_lines ? (uint32_t)lines - na_lines : 0;
-                    r->rps = tot_rps > na_rps ? tot_rps - na_rps : 0;
-                    r->cps = tot_cps > na_cps ? tot_cps - na_cps : 0;
-                    r->mps = tot_mps;
-                    r->skip_fz = (uint32_t)(g_warm_skip_fz - fz0); r->skip_stale = (uint32_t)(g_warm_skip_stale - st0);
-                    r->arch_hits = (uint32_t)(atomic_load(&g_warm_arch_hits) - hits0);
-                    // Include newly compiled archiveable rows in arch_hits for subsequent warm starts so total arch_hits matches full scan.
-                    uint32_t total_arch = r->rps + r->cps + r->mps;
-                    if (total_arch > r->arch_hits) r->arch_hits = total_arch;
-                    r->n_keys = (uint32_t)(kdata.length / sizeof(warm_key_pair_t));
-                    r->keys = kdata;
-                    r->non_arch_text = na_text.length ? na_text : nil;
-                    r->non_arch_bytes = (uint32_t)r->non_arch_text.length;
-                    [new_recs addObject:r];
+            NSArray<WarmTask *> *na_tasks = cached_na_datas.count ? warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped) : nil;
+            total_lines += na_lines;
+            if (total_lines > 0) {
+                warm_prog_t prog;
+                warm_prog_begin(&prog, total_lines);
+                arch_batch_begin();
+                if (na_lines > 0) { warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
+                for (NSUInteger pi = 0; pi < scan_files.count; pi++) {
+                    if (atomic_load(&g_warm_stop)) break;
+                    WarmScanFile *sf = scan_files[pi];
+                    uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz;
+                    uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
+                    warm_rec_begin();
+                    warm_prepare_run(sf->tasks, &prog);
+                    sf->tasks = nil;
+                    uint32_t uncacheable = 0, uncaptured = 0, rec_na_lines = 0, rec_na_rps = 0, rec_na_cps = 0;
+                    NSData *na_text = nil;
+                    NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &rec_na_lines, &rec_na_rps, &rec_na_cps);
+                    if (!atomic_load(&g_warm_stop) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
+                        !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
+                        g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
+                        WarmKeyRec *r = [WarmKeyRec new];
+                        memcpy(r->env_hash, env_hash, 32); memcpy(r->file_hash, sf->file_hash.bytes, 32);
+                        uint32_t tot_rps = (uint32_t)(g_warm_rps - rps0), tot_cps = (uint32_t)(g_warm_cps - cps0), tot_mps = (uint32_t)(g_warm_mps - mps0);
+                        r->lines = (uint32_t)sf->lines > rec_na_lines ? (uint32_t)sf->lines - rec_na_lines : 0;
+                        r->rps = tot_rps > rec_na_rps ? tot_rps - rec_na_rps : 0;
+                        r->cps = tot_cps > rec_na_cps ? tot_cps - rec_na_cps : 0;
+                        r->mps = tot_mps;
+                        r->skip_fz = (uint32_t)(g_warm_skip_fz - fz0); r->skip_stale = sf->skip_stale;
+                        r->arch_hits = (uint32_t)(atomic_load(&g_warm_arch_hits) - hits0);
+                        // Include newly compiled archiveable rows in arch_hits for subsequent warm starts so total arch_hits matches full scan.
+                        uint32_t total_arch = r->rps + r->cps + r->mps;
+                        if (total_arch > r->arch_hits) r->arch_hits = total_arch;
+                        r->n_keys = (uint32_t)(kdata.length / sizeof(warm_key_pair_t));
+                        r->keys = kdata;
+                        r->non_arch_text = na_text.length ? na_text : nil;
+                        r->non_arch_bytes = (uint32_t)r->non_arch_text.length;
+                        [new_recs addObject:r];
+                    }
                 }
+                arch_batch_end();
+                warm_prog_end(&prog, cached_lines);
+            } else if (cached_lines) {
+                MLOG("pipeline prepare: %ld lines (0 shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen not shown; "
+                     "bases 0 compiled, 0 from the archive, 0 reused; 0 specializations; archive compile-only: %llu indexed, 0 compiled (cached keys)",
+                     cached_lines, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - prep_t0) / 1e9, prepare_workers(),
+                     (unsigned long long)atomic_load(&g_warm_arch_hits));
+            } else {
+                MLOG("pipeline prepare: the prewarm lists hold nothing to build");
             }
-            if (!had_any) MLOG("pipeline prepare: the prewarm lists hold nothing to build");
         } else {
             long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
             if (skipped_community) atomic_store(&g_warm_capped, 1);
@@ -22769,7 +22860,7 @@ static void pkg_sweep(void) {
     }
     int mp_lv = mp_act_level();
     int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
-    int bp = mp_lv ? res_budget_pressure(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
+    int bp = mp_lv ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
     int under_pressure = (mp_lv && mp_cur >= mp_lv) || bp >= 1;
     if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
     g_sweep_last = g_tu_now;
@@ -24479,7 +24570,8 @@ static inline __attribute__((always_inline)) int cb_gpu_addr(int st, int reg, ui
 // Encode-time uniform snapshot fallback (DM_NVN_UB_SNAP=1, or a range not in g_ubq_cur_tab): small CPU-written uniform ranges copied into the submission arena.
 // When g_ubq_cur_tab holds a clean submit-time GPU-slab copy (mode 2), ub_snap returns its GPU address directly with no second copy or arena allocation.
 enum { UBS_N = 4096, UBS_MAX = UBQ_MAX };
-static struct { uint64_t addr, len, copy_len, sub, epoch, gpu; __unsafe_unretained id<MTLBuffer> buf; } g_ubs[UBS_N];
+static uint64_t g_ubs_gen;
+static struct { uint64_t addr, len, copy_len, sub, epoch, ubs_gen, gpu; __unsafe_unretained id<MTLBuffer> buf; } g_ubs[UBS_N];
 static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, uint64_t u_size, uint64_t direct, __unsafe_unretained id<MTLBuffer> *use) {
     uint64_t need = len < u_size ? len : ub_bound(u_size);
     if (!len || need > UBS_MAX || g_sbw_over) { g_ubs_direct++; return direct; }
@@ -24498,14 +24590,14 @@ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, u
         g_ubs_direct++; return direct;
     }
     unsigned h = (unsigned)((addr >> 8) ^ (addr >> 21) ^ (need << 3)) & (UBS_N - 1);
-    if (g_ubs[h].addr == addr && g_ubs[h].len == need && g_ubs[h].copy_len == copy_len && g_ubs[h].sub == g_sub_serial && g_ubs[h].epoch == g_arena_epoch) {
+    if (g_ubs[h].addr == addr && g_ubs[h].len == need && g_ubs[h].copy_len == copy_len && g_ubs[h].sub == g_sub_serial && g_ubs[h].epoch == g_arena_epoch && g_ubs[h].ubs_gen == g_ubs_gen) {
         g_ubs_reused++; *use = g_ubs[h].buf; return g_ubs[h].gpu;
     }
     __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u((size_t)need, &b);
     memcpy(at.cpu, (const void *)(uintptr_t)addr, (size_t)copy_len);
     if (copy_len < need) memset(at.cpu + copy_len, 0, (size_t)(need - copy_len));
     if (g_gml_on) { pthread_mutex_lock(&g_gsr_mu); uint64_t i = g_gsr_n++ % GSR_N; g_gsr[i].fence = g_fence + 1; g_gsr[i].lo = addr; g_gsr[i].hi = addr + copy_len; pthread_mutex_unlock(&g_gsr_mu); }
-    g_ubs[h].addr = addr; g_ubs[h].len = need; g_ubs[h].copy_len = copy_len; g_ubs[h].sub = g_sub_serial; g_ubs[h].epoch = g_arena_epoch; g_ubs[h].gpu = at.gpu; g_ubs[h].buf = b;
+    g_ubs[h].addr = addr; g_ubs[h].len = need; g_ubs[h].copy_len = copy_len; g_ubs[h].sub = g_sub_serial; g_ubs[h].epoch = g_arena_epoch; g_ubs[h].ubs_gen = g_ubs_gen; g_ubs[h].gpu = at.gpu; g_ubs[h].buf = b;
     g_ubs_made++; g_ubs_bytes += copy_len; *use = b; return at.gpu;
 }
 static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> *use) {
@@ -33832,6 +33924,22 @@ void mtl_exec(const uint8_t *p) {
     }
 }
 
+int mtl_sub_can_coalesce(int has_write) {
+    // Only coalesce consecutive NQ_COMMANDS nodes when no compute/blit/TF encoder, tracked GPU write
+    // outside an open render pass, shader write, dirty bindless alias, or pending mtl_sub_begin()
+    // CPU->GPU sync requires a submission boundary.
+    if (g_blit || g_tf_enc || g_b2b_n || g_pass_swrite || g_nua_bdirty || g_pkg_kept || g_nmovie_kept) return 0;
+    if (has_write && !g_enc) return 0;
+    if (atomic_load_explicit(&g_wt_pending, memory_order_acquire)) return 0;
+    if (atomic_load_explicit(&g_big_retire_n, memory_order_acquire)) return 0;
+    if (nvn_sparse_gen() != g_sp_noted || atomic_load_explicit(&g_prun_gen, memory_order_acquire) != g_prun_noted) return 0;
+    { int nvn_shadow_pending(void); if (nvn_shadow_pending()) return 0; }
+    return 1;
+}
+void mtl_sub_coalesce_step(void) {
+    g_ubs_gen++;
+}
+
 // ---------- Present: draw the swapchain texture to the CAMetalLayer; optional screenshot ----------
 static uint64_t g_present_n;
 static uint64_t g_present_ser;   // serial of the texture present_now last showed (tests: which of a present's pictures the display link showed)
@@ -33879,7 +33987,7 @@ static pthread_mutex_t g_shotq_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_present_origin_ll;   // the active frame's origin for the draw and all its screen captures
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]);
 static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]);
-static void present_shape(id<MTLTexture> src, const int crop[4], double *w, double *h);
+static void present_shape(double *w, double *h);
 enum { PRESENT_FAILED, PRESENT_STANDARD, PRESENT_METALFX };
 static int present_offscreen_m4_ex(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, int use_fx, void (^done)(int));
 static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, void (^done)(int));
@@ -33888,7 +33996,7 @@ static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLT
 // 1200x960 storybook crop in a 16:9 layer) so the picture keeps its presented aspect without downscaling either axis or letterboxing into the backing texture's shape.
 static int present_capture_size(id<MTLTexture> src, const int crop[4], size_t *out_w, size_t *out_h) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
-    double sw, sh; present_shape(src, crop, &sw, &sh);
+    double sw, sh; present_shape(&sw, &sh);
     size_t w = r[2], h = r[3];
     if (sw > 0 && sh > 0) {
         double want = sw / sh, have = (double)w / (double)h;
@@ -34534,17 +34642,11 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh) 
 }
 // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
 // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
-// (vi::CreateLayer with a size, hle_vi.c). A screen of another shape than 16:9 (DM_SCREEN_ASPECT, loader.c) counts only for a crop or a texture of its shape: only builds with
-// screen-shape stubs render it. Breath of the Wild presents a whole texture of the taller shape; a game that keeps larger window textures and moves its crop presents a crop of it.
-static _Atomic uint64_t g_layer_shape, g_screen_shape;   // w | h << 32, 0 = none
+// (vi::CreateLayer with a size, hle_vi.c).
+static _Atomic uint64_t g_layer_shape;   // w | h << 32, 0 = none
 void mtl_present_layer(uint32_t w, uint32_t h) { atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }
-void mtl_present_screen(uint32_t w, uint32_t h) { atomic_store(&g_screen_shape, (uint64_t)w | (uint64_t)h << 32); }
-static void present_shape(id<MTLTexture> src, const int crop[4], double *w, double *h) {
-    uint64_t v = atomic_load(&g_screen_shape);
-    double sr = v ? (double)(uint32_t)v / (double)(v >> 32) : 0;
-    if (v && crop && crop[2] > 0 && crop[3] > 0 && fabs(((double)crop[2] / crop[3]) / sr - 1) < 0.01) { *w = crop[2]; *h = crop[3]; return; }
-    if (v && fabs(((double)src.width / src.height) / sr - 1) < 0.01) { *w = src.width; *h = src.height; return; }
-    v = atomic_load(&g_layer_shape);
+static void present_shape(double *w, double *h) {
+    uint64_t v = atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
 }
 // The valid source rectangle of a present (x, y, width, height; the crop of nvnWindowSetCrop, zero = the whole texture); 0 when it lies outside the texture
@@ -34560,7 +34662,7 @@ static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
+    present_shape(&pw, &ph);
     MTLViewport vp = present_viewport(pw, ph, dw, dh);
     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
@@ -34964,7 +35066,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     int route = present_route(src.pixelFormat, dst.pixelFormat);   // from the window's format: after MetalFX the picture is in the scaler's output format
     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
     double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
+    present_shape(&pw, &ph);
     MTLViewport vp = present_viewport(pw, ph, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = t_present_origin_ll, wrote = 0;
@@ -35169,7 +35271,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     if (!src) return 0;
     // The picture's shape for the front end's layout (front.h front_picture_shape): reported when its width / height changes by more than 0.1 %, not on a size change of the same
     // shape (1280x720 handheld, 1920x1080 docked)
-    { static double last; double w, h; present_shape(src, crop, &w, &h); double a = w / h;
+    { static double last; double w, h; present_shape(&w, &h); double a = w / h;
       if (fabs(a - last) > last * 0.001) { last = a; MLOG("present: picture shape %.0fx%.0f (%.3f:1) for the front end's layout", w, h, a); front_picture_shape((int)w, (int)h); } }
     // A texture made on first resolution joins the residency set (res_add), which a submission commits; a window texture presented before any submission has used it was still
     // outside the committed set when the display command buffer sampled it. Super Smash Bros. Ultimate presents its window texture in its first frames before drawing into it:
@@ -35830,7 +35932,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     int tgt = mtl_fps_target();
     int vrr120 = link_vrr_120();
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
-    if (!g_present_link_env && want && tgt == 40) want = 2;   // 40 fps needs the 120 Hz link (3 ticks = 25 ms) when the link rate is automatic
+    if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);
     int vrr_no_link = want == 1 && vrr120 && !vrr_keep_link;
@@ -36279,7 +36381,6 @@ static struct {
     int gen_ok;
     _Atomic uint64_t ticket, ev, pq;
 } g_snap[SNAP_MAX];
-static _Atomic uint64_t g_snap_bytes;
 static id<MTL4CommandAllocator> g_snap_alloc[SNAP_MAX]; static id<MTL4CommandBuffer> g_snap_cb[SNAP_MAX];
 static uint64_t g_snap_v;
 static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
@@ -36305,6 +36406,7 @@ static void snap_drain(int strict) {
     while (![g_snap_ev waitUntilSignaledValue:v timeoutMS:10000]) {
         if (strict) MDIE("present snapshots: GPU did not drain within 10 s");
     }
+    fgw_retire_drain();
 }
 static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken);
 // Under g_pq_mu: with frame generation a slot's ticket is tk + 1 (its owed real picture runs before tk + 1 is taken, or is skipped when it is), so the slot is free once
@@ -36372,19 +36474,17 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
     pthread_mutex_lock(&g_pq_mu); int busy = !snap_slot_free(atomic_load(&g_snap[k].ticket)); pthread_mutex_unlock(&g_pq_mu);
     uint64_t ev = atomic_load(&g_snap[k].ev);
     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+    fgw_retire_drain();
     // The completed replacement copy followed the old texture's last present by queue order on g_q4 or by g_pres_ev from g_pq4.
     // Hold removed allocations alive until after [g_snap_res commit] and unlock g_res_commit_mu so no concurrent Metal 4 commit reads a freed allocation.
-    id<MTLTexture> old = g_snap[k].old, gen_old = g_snap[k].gen_old, pyr_old[FGW_LEVELS];
-    int rm = old != nil || gen_old != nil;
-    for (int l = 0; l < FGW_LEVELS; l++) { pyr_old[l] = g_snap[k].pyr_old[l]; if (pyr_old[l]) rm = 1; }
-    if (rm) {
-        pthread_mutex_lock(&g_res_commit_mu);
-        if (old) { atomic_fetch_sub_explicit(&g_snap_bytes, old.allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:old]; g_snap[k].old = nil; }
-        if (gen_old) { atomic_fetch_sub_explicit(&g_snap_bytes, gen_old.allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:gen_old]; g_snap[k].gen_old = nil; }
-        for (int l = 0; l < FGW_LEVELS; l++) if (pyr_old[l]) { atomic_fetch_sub_explicit(&g_snap_bytes, pyr_old[l].allocatedSize, memory_order_relaxed); [g_snap_res removeAllocation:pyr_old[l]]; g_snap[k].pyr_old[l] = nil; }
-        [g_snap_res commit];
-        pthread_mutex_unlock(&g_res_commit_mu);
+    NSMutableArray<id<MTLAllocation>> *rm = nil;
+    if (g_snap[k].old) { if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS]; [rm addObject:g_snap[k].old]; g_snap[k].old = nil; }
+    if (g_snap[k].gen_old) { if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS]; [rm addObject:g_snap[k].gen_old]; g_snap[k].gen_old = nil; }
+    for (int l = 0; l < FGW_LEVELS; l++) if (g_snap[k].pyr_old[l]) {
+        if (!rm) rm = [NSMutableArray arrayWithCapacity:2 + FGW_LEVELS];
+        [rm addObject:g_snap[k].pyr_old[l]]; g_snap[k].pyr_old[l] = nil;
     }
+    if (rm) snap_res_remove_many(rm);
     g_snap[k].gen_ok = 0;
     // A present of the current texture may still be pending on g_pq4. The next copy waits for it on the GPU.
     uint64_t pt = atomic_load(&g_snap[k].pq); int pwait = pt && g_pres_ev && g_pres_ev.signaledValue < pt;
@@ -36420,7 +36520,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4], 
         // The old texture stays resident (and referenced) until the slot's next use: the busy check above means its last present was committed, not that the GPU has run it,
         // and a texture removed here was sampled outside the residency set by a display command buffer still queued
         g_snap[k].old = dst; dst = nt;
-        snap_res_add(dst); atomic_fetch_add_explicit(&g_snap_bytes, dst.allocatedSize, memory_order_relaxed);
+        snap_res_add(dst);
         if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
         serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
         MLOG("present snapshots: ring slot %d %lux%lu format %lu%s%s", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat,
@@ -37002,7 +37102,7 @@ void mem_census(const char *why) { @autoreleasepool {
     uint64_t arena_n = atomic_load_explicit(&g_arena_live, memory_order_relaxed);
     uint64_t arena_b = atomic_load_explicit(&g_arena_live_bytes, memory_order_relaxed);
     uint64_t geo_b = atomic_load_explicit(&g_gb_live_bytes, memory_order_relaxed);
-    uint64_t snap_b = atomic_load_explicit(&g_snap_bytes, memory_order_relaxed);
+    uint64_t snap_b = atomic_load_explicit(&g_snap_res_alloc_bytes, memory_order_relaxed);
     uint64_t edge_b = atomic_load_explicit(&g_pkg_edge_bytes, memory_order_relaxed);
     uint64_t lib_n = atomic_load_explicit(&g_lib_data_n, memory_order_relaxed);
     uint64_t lib_b = atomic_load_explicit(&g_lib_data_bytes, memory_order_relaxed);
