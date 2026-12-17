@@ -1819,6 +1819,17 @@ static int vrange_find_max(vrange_tab *t, uintptr_t addr, uintptr_t *out_lo, uin
     if (out_hi) *out_hi = best_hi;
     return 1;
 }
+// Whether live ranges in t cover every byte of [lo, hi).
+static int vrange_covers(vrange_tab *t, uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo || !t->n) return 0;
+    uintptr_t cur = lo;
+    while (cur < hi) {
+        uintptr_t rhi = 0;
+        if (!vrange_find_max(t, cur, NULL, &rhi) || rhi <= cur) return 0;
+        cur = rhi;
+    }
+    return 1;
+}
 static size_t vtouch_first(uintptr_t lo) {
     size_t a = 0, b = g_nvtouch;
     while (a < b) { size_t m = a + (b - a) / 2; if (g_vtouch[m].hi <= lo) a = m + 1; else b = m; }
@@ -1828,6 +1839,19 @@ static int vtouch_overlaps(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo || !g_nvtouch) return 0;
     size_t i = vtouch_first(lo);
     return i < g_nvtouch && g_vtouch[i].lo < hi;
+}
+static int big_of(uint64_t addr);
+// Whether live block-linear textures cover p's storage closely enough for gmem_map to skip wiring a duplicate zero-copy buffer.
+// Sparse virtual segments skip when any live block-linear texture overlaps the segment; ordinary non-big pools skip only when live
+// block-linear textures cover the entire pool [p->lo, p->hi) so no sub-allocated raw buffer can live in an uncovered slice.
+static int pool_vtex_covers_locked(const pool_ent *p) {
+    if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return vrange_overlaps(&g_vtex, p->lo, p->hi);
+    return vrange_covers(&g_vtex, p->lo, p->hi);
+}
+static int pool_vtex_skippable_locked(const pool_ent *p) {
+    if (p->reach == REACH_SPAN) return 0;
+    if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (p->reach != REACH_END || big_of((uint64_t)p->lo) >= 0)) return 0;
+    return !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && pool_vtex_covers_locked(p);
 }
 static int vtouch_add_locked(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return 0;
@@ -1911,7 +1935,7 @@ static int vseg_clear_skip_locked(uintptr_t lo, uintptr_t hi, int only_if_no_vte
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->lo >= hi) break;
         if (p->reach == REACH_SPAN || !p->gmem_skip || p->hi <= lo) continue;
-        if (only_if_no_vtex && vrange_overlaps(&g_vtex, p->lo, p->hi)) continue;
+        if (only_if_no_vtex && pool_vtex_covers_locked(p)) continue;
         p->gmem_skip = 0; woke = 1;
     }
     return woke;
@@ -1965,7 +1989,7 @@ void mtl_vtex_drop_pool(const void *pool) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
         int woke = 0;
         for (int i = 0; i < g_npool; i++)
-            if (g_pools[i].gmem_skip && !vrange_overlaps(&g_vtex, g_pools[i].lo, g_pools[i].hi)) { g_pools[i].gmem_skip = 0; woke = 1; }
+            if (g_pools[i].gmem_skip && !pool_vtex_covers_locked(&g_pools[i])) { g_pools[i].gmem_skip = 0; woke = 1; }
         if (woke) atomic_fetch_add(&g_pool_gen, 1);
     }
     pthread_mutex_unlock(&g_mu);
@@ -1986,18 +2010,17 @@ static void vtex_add(uint64_t serial, const void *pool, uintptr_t lo, uintptr_t 
     pthread_mutex_lock(&g_mu);
     if (vrange_put(&g_vtex, serial, pool, lo, hi)) {
         atomic_store_explicit(&g_vtex_n, g_vtex.n, memory_order_relaxed);
-        // Reclaim any base sparse segment that gmem_map already wired before this texture was initialized,
-        // provided no direct lookup, live NVNbuffer, or buffer touch ever used it.
+        // Reclaim any sparse segment or ordinary pool that gmem_map already wired before its block-linear textures were initialized,
+        // provided no direct lookup, texture upload lookup, live NVNbuffer, or buffer touch ever used it.
         if (g_npool) {
             pidx_sort();
             int reclaimed = 0;
             for (int k = pidx_first_base_overlap(lo); k < g_npool; k++) {
                 pool_ent *p = &g_pools[g_pidx[k]];
                 if (p->lo >= hi) break;
-                if (!(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || p->reach == REACH_SPAN) continue;
                 if (p->hi <= lo) continue;
                 if (!p->res || p->n_other || p->n_tex_reads) continue;
-                if (vrange_overlaps(&g_vbuf, p->lo, p->hi) || vtouch_overlaps(p->lo, p->hi)) continue;
+                if (!pool_vtex_skippable_locked(p)) continue;
                 id<MTLBuffer> b = p->buf;
                 p->buf = nil; p->gpu = 0; p->blen = 0; p->res = 0; p->gmem_skip = 1; g_pool_res_n--;
                 if (b) {
@@ -2189,7 +2212,7 @@ static int prun_notes_take(uint64_t *seen, uint64_t (*out)[2], const void **bufs
 // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
 static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     as_drop_pool(mem);
-    int bg = -1, noted = 0, removed_virt = 0; uintptr_t rlo = 0, rhi = 0;
+    int bg = -1, noted = 0, removed_virt = 0, removed_ord = 0; uintptr_t rlo = 0, rhi = 0, olo = 0, ohi = 0;
     for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf;
@@ -2197,6 +2220,10 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
                 if (!removed_virt || g_pools[i].lo < rlo) rlo = g_pools[i].lo;
                 if (!removed_virt || g_pools[i].hi > rhi) rhi = g_pools[i].hi;
                 removed_virt = 1;
+            } else {
+                if (!removed_ord || g_pools[i].lo < olo) olo = g_pools[i].lo;
+                if (!removed_ord || g_pools[i].hi > ohi) ohi = g_pools[i].hi;
+                removed_ord = 1;
             }
             if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
             if (b) {
@@ -2225,9 +2252,18 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
         }
     }
     if (bg >= 0) {
+        if (!removed_ord || g_big[bg].lo < olo) olo = g_big[bg].lo;
+        if (!removed_ord || g_big[bg].hi > ohi) ohi = g_big[bg].hi;
+        removed_ord = 1;
         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
         free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
+    }
+    if (removed_ord && ohi > olo) {
+        int still = 0;
+        for (int i = 0; i < g_npool && !still; i++) if (g_pools[i].lo < ohi && g_pools[i].hi > olo) still = 1;
+        for (int k = 0; k < g_nbig && !still; k++) if (g_big[k].lo < ohi && g_big[k].hi > olo) still = 1;
+        if (!still) vtouch_drop_range_locked(olo, ohi);
     }
 }
 // Once out of the table and with g_pool_gen bumped, a buffer is reached only by what a submission already encoded: so with none open it waits for the last committed fence, not the
@@ -5866,7 +5902,7 @@ void mtl_tex_init(const tex_t *t) {
     own_tex_live_put_locked(t);
     if (desc) free(nvn_hm_put(&g_image_desc, &t->serial, desc));
     pthread_mutex_unlock(&g_smu);
-    if (t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->mem && t->L.size) {
+    if (t->pool && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && t->mem && t->L.size) {
         int block_linear = t->d.target != NVN_TEXTURE_TARGET_BUFFER &&
                            !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
         if (block_linear) vtex_add(t->serial, t->pool, (uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size);
@@ -12238,7 +12274,7 @@ static void ad_draw(NvProg *pr);
 static void ad_draw_stage(NvShader *sh, int st);
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
-@interface WarmItem : NSObject { @public int kind, pull; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
+@interface WarmItem : NSObject { @public int kind, pull, off; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
 @implementation WarmItem @end
 static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
 
@@ -12792,6 +12828,14 @@ static FnOff *fn_off(id<MTLFunction> f, uint64_t off) {
 }
 // f's Metal 4 descriptor, specialized per host function-constant spec (FN_OFF_* / FN_SPEC_*)
 static MTL4FunctionDescriptor *fn4_of_b(id<MTLFunction> f, uint64_t off) { FnOff *o = fn_off(f, off); return o ? o->d4 : fn4_of(f); }
+static int fn_has_pool_mark(id<MTLFunction> f) {
+    MTL4FunctionDescriptor *fd = fn4_of(f);
+    if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) fd = ((MTL4SpecializedFunctionDescriptor *)fd).functionDescriptor;
+    if (![fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return 0;
+    MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
+    // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): fn4_note refuses a nil name
+    return [ld.library newFunctionWithName:ld.name].functionConstantsDictionary[@"dm_pool_mark_off"] != nil;
+}
 // The function an MTLDevice pipeline is built from (fn_dev), specialized per host spec through its library, once. A failed specialization keeps the defaults
 static id<MTLFunction> fn_dev_b(id<MTLFunction> f, uint64_t off) {
     FnOff *o = fn_off(f, off);
@@ -14926,6 +14970,13 @@ static NSMutableArray<NvArena *> *g_gb_pool, *g_gb_sub; static NvArena *g_gb_cur
 static void geo_big_reset(void) {
     g_gb_cur = nil;
     for (NvArena *a in g_gb_sub) { a->used = 0; if (!g_gb_cur || a->len > g_gb_cur->len) g_gb_cur = a; }
+}
+// Whether n bytes fit in a block already owned by this submission without allocating a new private Metal buffer (used by geo_run_walk).
+static int geo_big_fits(uint64_t n) {
+    n = (n + 255) & ~255ull;
+    if (g_gb_cur && g_gb_cur->used + n <= g_gb_cur->len) return 1;
+    for (NvArena *it in g_gb_sub) if (it->used + n <= it->len) return 1;
+    return 0;
 }
 static uint64_t geo_big_take(uint64_t n) {
     n = (n + 255) & ~255ull;
@@ -20678,6 +20729,7 @@ static int warm_hash_dir_msl(CC_SHA256_CTX *ctx, NSString *dir) {
     }
     return has_img || n > 0;
 }
+static int pool_mark_skip_mode(void);
 static int warm_keys_env_hash(uint8_t out[32]) {
 #if TARGET_OS_OSX
     live_configure();
@@ -20685,9 +20737,9 @@ static int warm_keys_env_hash(uint8_t out[32]) {
 #endif
     if (!g_msl_dir.length) return 0;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-    const char tag[] = "DMWARMK2:" DMSH_CHAIN;
+    const char tag[] = "DMWARMK3:" DMSH_CHAIN;
     CC_SHA256_Update(&ctx, tag, (CC_LONG)sizeof tag);
-    uint64_t flags[4] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on()};
+    uint64_t flags[5] = {(uint64_t)atomic_load(&g_depth_zero), (uint64_t)rop_f16_need(), (uint64_t)mwa_on(), (uint64_t)hybrid_on(), (uint64_t)(pool_mark_skip_mode() != 0)};
     CC_SHA256_Update(&ctx, flags, sizeof flags);
     NSString *gpu = g_dev.architecture.name ?: @"";
     NSString *osb = arch_os_build() ?: @"";
@@ -20976,7 +21028,7 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
 static void arch_adopt_files(int prebuilt_only);
 // Compile-only prewarm captures whose shader function was under way in another capture (fn_claim): deferred like PreLater so workers
 // keep compiling unrelated pipelines and never fall back to unarchived plain_rps/plain_cps builds whose result would be discarded (#4007).
-@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
+@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
 @implementation WarmLater @end
 static NSMutableArray<WarmLater *> *g_warm_later;
 static _Atomic int g_warm_defer_on;
@@ -21013,14 +21065,14 @@ static WarmLater *warm_later_take(int wait) {
     pthread_mutex_unlock(&g_fn_mu);
     return nil;
 }
-static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
+static void warm_compile_capture_ex(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer, int count_done) {
     uint64_t ct0 = bp_now(); int cap = 0, busy = 0; NSError *e = nil;
     int wait_ms = allow_defer ? 0 : fn_wait_ms();
     id ps = kind == 2 ? (id)arch_capture_cs_sparse_try((MTL4ComputePipelineDescriptor *)d, &e, &cap, wait_ms, allow_defer ? &busy : NULL, NULL)
                       : (id)arch_capture_sparse_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL, NULL);
     if (busy) {
         WarmLater *wl = [WarmLater new];
-        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->desc = d; wl->err_ctx = err_ctx;
+        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->count_done = count_done; wl->desc = d; wl->err_ctx = err_ctx;
         wl->fn = fn_ids(d, wl->fk);
         warm_later_put(wl);
         return;
@@ -21030,7 +21082,7 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
         if (kind == 1) { g_compact_ns += ct1 - ct0; if (cap) { g_compacted++; g_compact_bases++; } else g_compact_bad = 1; }
         else { if (cap) g_compacted++; else g_compact_bad = 1; }
     }
-    g_warm_done++;
+    if (count_done) g_warm_done++;
     if (ps && cap) {
         if (kind == 1) { g_pb_built++; g_pt_comp_ns += ct1 - ct0; g_pb_base_ns += ct1 - ct0; atomic_fetch_add(&g_warm_compiled, 1); g_warm_rps++; }
         else if (kind == 2) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, ct1 - ct0); atomic_fetch_add(&g_warm_compiled, 1); g_warm_cps++; }
@@ -21048,8 +21100,19 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
         else MLOG("[RED] task / mesh pipeline prewarm failed: %s: %s", err_ctx ? err_ctx.UTF8String : "-", e ? e.localizedDescription.UTF8String : "invalid depth/stencil formats");
     }
 }
+static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, int need_compact, NSString *err_ctx, int allow_defer) {
+    warm_compile_capture_ex(kind, d, vd, need_compact, err_ctx, allow_defer, 1);
+}
 static void warm_run_later(WarmLater *wl) {
-    @autoreleasepool { warm_compile_capture(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1); }
+    @autoreleasepool { warm_compile_capture_ex(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1, wl->count_done); }
+}
+static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
+    offs[0] = FN_OFF_BORDER | FN_OFF_SPARSE;
+    if (cs && include_pm_off && fn_has_pool_mark(cs->fn)) {
+        offs[1] = FN_OFF_BORDER | FN_OFF_POOL_MARK | FN_OFF_SPARSE;
+        return 2;
+    }
+    return 1;
 }
 static void warm_task(WarmTask *t) {
     @autoreleasepool {
@@ -21059,27 +21122,42 @@ static void warm_task(WarmTask *t) {
         int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
+            int offs[2];
+            int noff = warm_compute_offs(cs, g_pre_tool || pool_mark_skip_mode() != 0, offs);
             if (compile_only) {
-                MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-                if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-                    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-                    int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
-                    int hit = arch_index_has_sparse_ex(d, 1, &need_compact, &ak, &ak3, &fb_used);
-                    warm_rec_note_key(ak, ak3);
-                    if (hit && !need_compact) {
-                        atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; g_warm_done++; return;
+                int done_counted = 0, non_arch = 0;
+                for (int vi = 0; vi < noff; vi++) {
+                    MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, offs[vi]) : nil;
+                    if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                        MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
+                        int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
+                        int hit = arch_index_has_sparse_ex(d, 1, &need_compact, &ak, &ak3, &fb_used);
+                        warm_rec_note_key(ak, ak3);
+                        if (hit && !need_compact) {
+                            atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_cps++; continue;
+                        }
+                        if (warm_claim_key(ak ? ak : ak3)) {
+                            int count_done = (vi == noff - 1);
+                            if (count_done) done_counted = 1;
+                            warm_compile_capture_ex(2, fb_used ?: d, 0, need_compact, nil, allow_defer, count_done);
+                            continue;
+                        }
+                        g_warm_cps++;
+                    } else if (cs && !non_arch) {
+                        non_arch = 1;
+                        warm_rec_note_non_arch_line([NSString stringWithFormat:@"C\t%@\n", t->key], 2);
                     }
-                    if (warm_claim_key(ak ? ak : ak3)) { warm_compile_capture(2, fb_used ?: d, 0, need_compact, nil, allow_defer); return; }
-                    g_warm_cps++;
-                } else if (cs) {
-                    warm_rec_note_non_arch_line([NSString stringWithFormat:@"C\t%@\n", t->key], 2);
                 }
-                g_warm_done++; return;
+                if (!done_counted) g_warm_done++;
+                return;
             }
-            id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
-            if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-            if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
-            else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+            for (int vi = 0; vi < noff; vi++) {
+                e = nil;
+                id ps = cs ? cps_new_b(cs->fn, offs[vi], &e) : nil;   // the common pipelines (g_cps): probe/startup and, for pool-marked kernels, steady-frame
+                if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+                if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
+                else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+            }
             g_warm_done++; return;
         }
         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
@@ -21949,10 +22027,14 @@ static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
         NSMutableArray<MTL4PipelineDescriptor *> *out = [NSMutableArray array];
         if (t->kind == 2) {
             NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
-            MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
-            if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
-                MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = fd;
-                [out addObject:c];
+            int offs[2];
+            int noff = warm_compute_offs(cs, 1, offs);
+            for (int vi = 0; vi < noff; vi++) {
+                MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, offs[vi]) : nil;
+                if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                    MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = fd;
+                    [out addObject:c];
+                }
             }
             return out;
         }
@@ -22386,7 +22468,7 @@ static uint64_t dummy_samp_rid(void) { static uint64_t rid; if (!rid) rid = dumm
 // buffer. One buffer per element type and pool base: the bound n (DMSH_POOL_HEAD bytes), then the resource ID of each ID of the pool bound at the draw (base = S.tex_base / S.samp_base,
 // as ubo_tex_id adds), the dummy where an ID holds nothing or a texture of another type, and the dummy at n for IDs past the table. Patched or rebuilt when a registration or a texture's
 // storage changes (g_reg_gen, g_ser_gen); the old buffer goes when the submissions that used it have completed. Every texture is in the residency set already (res_add at creation). Caller holds g_rmu
-#define POOL_SNAPS 16
+#define POOL_SNAPS 24
 // Each table keeps two lists of IDs, so that a change takes again only the IDs it can reach (n -1: more than POOL_IDS_MAX of them, and that change builds the table whole):
 // dead: the IDs a texture table holds the dummy for because their storage did not exist (pool_entry), which a memory pool added later can bring (REG_POOL);
 // trans: the IDs whose entry is a view of a retired registration made in submission sub, which goes at that submission's end (treg_finish_submission), so the next submission
@@ -24052,8 +24134,8 @@ static id<MTLBuffer> gmem_map(void) {
         pool_ent *p = &g_pools[g_pidx[k]];
         if (p->reach == REACH_SPAN && !p->res) continue;   // emit already-resident REACH_SPANs so interior base segments are not double-wired
         if (!addr_meets(p->lo, p->hi)) continue;
-        // A sparse virtual segment that holds only live block-linear textures (no direct GPU lookups, no live NVNbuffer, no buffer touch) keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
-        if (p->reach != REACH_SPAN && (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !p->n_other && !vrange_overlaps(&g_vbuf, p->lo, p->hi) && !vtouch_overlaps(p->lo, p->hi) && vrange_overlaps(&g_vtex, p->lo, p->hi)) {
+        // A sparse virtual segment or fully-covered ordinary pool holding only live block-linear textures keeps its texels in Metal textures; do not wire a duplicate zero-copy buffer in gmem_map.
+        if (pool_vtex_skippable_locked(p)) {
             p->gmem_skip = 1;
             continue;
         }
@@ -24123,16 +24205,16 @@ static void gmem_discover(NvShader *sh, int stage) {
         }
         g_gptr_reads++;
         if (!ptr) continue;
-        uintptr_t lo = 0, hi = 0; int is_virt = 0;
+        uintptr_t lo = 0, hi = 0;
         pthread_mutex_lock(&g_mu);
         int b = big_of(ptr), p = b < 0 ? pool_held_base(ptr, 1) : -1;
         if (b >= 0) { lo = g_big[b].lo; hi = g_big[b].hi; }
-        else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; is_virt = (g_pools[p].flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) != 0; }
+        else if (p >= 0) { lo = g_pools[p].lo; hi = g_pools[p].hi; }
         int fresh = hi > lo && !addr_meets(lo, hi);
         pthread_mutex_unlock(&g_mu);
         if (fresh) { g_gptr_added++; g_gptr_bytes += hi - lo; }
         if (hi > lo) {
-            if (is_virt) mtl_vtouch_add((const void *)lo, hi - lo);
+            mtl_vtouch_add((const void *)lo, hi - lo);
             mtl_pool_addressed((const void *)lo, hi - lo);
         }
     }
@@ -25474,15 +25556,22 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             slots[aid] = pb ? pb.gpuAddress : b->kind == NVN_RB_SAMPP ? pool_gpu(1, 0, 0, S.samp_base, &pb) : pool_gpu(0, b->dtt, b->dpf, S.tex_base, &pb);
             USE(pb, MTLResourceUsageRead);
             if (b->f1d) {
-                __unsafe_unretained id<MTLBuffer> buffers = nil;
-                uint64_t buffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, b->dpf, S.tex_base, &buffers);
-                uint32_t rn = *(const uint32_t *)pb.contents, bn = *(const uint32_t *)buffers.contents;
-                uint64_t rows[DMSH_POOL_ROW_WORDS] = {MIN(rn, bn), slots[aid], buffer_address};
+                __unsafe_unretained id<MTLBuffer> buffers = nil, ubuffers = nil, sbuffers = nil;
+                uint64_t buffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, S.tex_base, &buffers);
+                uint64_t ubuffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_UINT, S.tex_base, &ubuffers);
+                uint64_t sbuffer_address = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_SINT, S.tex_base, &sbuffers);
+                uint32_t rn = *(const uint32_t *)pb.contents;
+                uint32_t bn = *(const uint32_t *)buffers.contents;
+                uint32_t un = *(const uint32_t *)ubuffers.contents;
+                uint32_t sn = *(const uint32_t *)sbuffers.contents;
+                uint64_t rows[DMSH_POOL_ROW_WORDS] = {MIN(MIN(rn, bn), MIN(un, sn)), slots[aid], buffer_address, ubuffer_address, sbuffer_address};
                 __unsafe_unretained id<MTLBuffer> header;
                 arena_at hat = arena_take_u(sizeof rows, &header);
                 memcpy(hat.cpu, rows, sizeof rows);
                 slots[aid] = hat.gpu;
                 USE(buffers, MTLResourceUsageRead);
+                USE(ubuffers, MTLResourceUsageRead);
+                USE(sbuffers, MTLResourceUsageRead);
                 USE(header, MTLResourceUsageRead);
             }
             if (bl) PD("B %llu st%d %s pool base %d", g_stat_pass, nvn_stage, b->kind == NVN_RB_SAMPP ? "sampler" : "texture", b->kind == NVN_RB_SAMPP ? S.samp_base : S.tex_base);
@@ -30650,7 +30739,7 @@ static void warm_claim(void) {
         } else {
             NvShader *cs = g_shcache[item->key];
             if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
-            cps_key key = {(__bridge const void *)cs, FN_OFF_BORDER | FN_OFF_SPARSE};   // warm_task built the common function, without border corrections or sparse storage fallback
+            cps_key key = {(__bridge const void *)cs, (uintptr_t)item->off};
             if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
         }
     }
@@ -30865,7 +30954,7 @@ static uint64_t loop_state(NvShader *cs) {
 }
 enum { CPS_DIED_RETRY_MAX = 3 };
 static id<MTLComputePipelineState> dispatch_pso(NvShader *cs) {
-    int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
+    int off = (!border_need(cs, 5) ? FN_OFF_BORDER : 0) | (cs->rf.tex_pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(cs, 5) ? FN_OFF_SPARSE : 0);
     cps_key k = {(__bridge const void *)cs, (uintptr_t)off};
     id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
     if (!ps) {
