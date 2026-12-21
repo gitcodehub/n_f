@@ -83,8 +83,10 @@ static int live_at(int i) { return atomic_load_explicit(&rg(i)->live, memory_ord
 // registered again over other memory (add_range picks the first free slot, so the one just retired), read the new pool's end with the old start: the page index went past the
 // arrays (the fault hook wrote there), or a dirty check read the old born with the new zeroed generations and called a written page clean (PR #2225 follow-up; t_dirty_reuse).
 // Both sides are seq_cst: the pin is counted before live is read, and nvn_dirty_remove_range clears live before add_range reads the count, so either add_range sees the pin and
-// waits, or this reader sees live clear (or set again, with the new pool's fields complete). Returns 0, unpinned, when the slot is not live. Usable in the signal handler
+// skips/waits on the slot, or this reader sees live clear (or set again, with the new pool's fields complete). A relaxed pre-check skips stale kept handles on retired slots without
+// bouncing pins. Returns 0, unpinned, when the slot is not live. Usable in the signal handler
 static int pin(range_t *r) {
+    if (!atomic_load_explicit(&r->live, memory_order_relaxed)) return 0;
     atomic_fetch_add(&r->pins, 1);
     if (atomic_load(&r->live)) return 1;
     atomic_fetch_sub_explicit(&r->pins, 1, memory_order_release); return 0;
@@ -273,12 +275,15 @@ static _Atomic(pthread_t) g_own; static _Atomic uint64_t g_own_writes;
 static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_order_relaxed); if (o && pthread_equal(o, pthread_self())) atomic_fetch_add(&g_own_writes, 1); }
 void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
 uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
-static _Atomic uint64_t g_sparse_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
+static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
 static void watch_note(range_t *r, uintptr_t p) {
     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
     if (!w) return;
     uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
-    if (prev & WATCH_SPARSE) atomic_fetch_add(&g_sparse_writes, 1);
+    if (prev & WATCH_SPARSE) {
+        atomic_fetch_add(&g_sparse_writes, 1);
+        atomic_fetch_add(&g_sparse_phys_writes, 1);
+    }
     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
 }
 static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
@@ -383,8 +388,13 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
-    int slot = -1;
-    for (int i = 0; i < n; i++) if (!live_at(i)) { slot = i; break; }
+    int slot = -1, pinned_slot = -1;
+    for (int i = 0; i < n; i++) {
+        if (live_at(i)) continue;
+        if (!atomic_load(&rg(i)->pins)) { slot = i; break; }
+        if (pinned_slot < 0) pinned_slot = i;
+    }
+    if (slot < 0 && n >= MAX_RANGE) slot = pinned_slot;
     if (slot < 0) {
         if (n >= MAX_RANGE) {
             int expected = 0;
@@ -725,6 +735,7 @@ void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
+uint64_t nvn_dirty_sparse_phys_writes(void) { return atomic_load(&g_sparse_phys_writes); }
 void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
 // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
 void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }
