@@ -84,6 +84,7 @@ APP_POOL = 0xCD500000               # the application memory pool of a 4 GB Swit
 OUNCE_POOL = 0x240000000            # a Switch 2 game's (9 GB of 12 GB, not measured; Donkey Kong Bananza's heaps do not fit in a Switch 1 pool)
 MiB = 1 << 20
 SDK_VERSION = re.compile(rb'(?i)NintendoSDK_nnSdk-(?:[a-z]+_)?([0-9_]+)')   # SDK 12 spells it NintendoSdk_, SDK 16 NintendoSDK_; the Switch 2's SDKs name a variant (nnSdk-Generic_22_2_0, loader.c dm_sdk_major)
+UNITY_VERSION = re.compile(rb'(?<![0-9.])(?:5\.[56]|(?:20[12][0-9]|6000)\.[0-9]+)\.[0-9]+[abfp][0-9]+(?![0-9.])')   # 5.5.0p1, 2021.3.16f1, 2017.1.2p4 (a patch release), 6000.0.58f2 (Unity 6)
 
 
 def glsl_sources(img):
@@ -178,7 +179,7 @@ def facts_of(exefs, romfs):
         for pat, name in MARKERS:
             if pat in img: F['markers'].setdefault(name, []).append(p.name)
         if p.name == 'main':
-            F['unity'] = {v.decode() for v in re.findall(rb'20[12][0-9]\.[0-9]+\.[0-9]+f[0-9]', img)}
+            F['unity'] = {v.decode() for v in UNITY_VERSION.findall(img)}
             F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), glsl_sources(img), gl_name_count(img, m['imports'])
             F['gl_src'] = gl_sources(img)
             F['gl_fixed_calls'] = gl_fixed_calls(img, m['imports'])
@@ -592,13 +593,15 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False, graphics=''):
             spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
     gl_files = 0
     if gl_names or fixed_calls:
-        from gl_shaders import is_standalone_glsl, paired_sources, text_of
+        from gl_shaders import crab_sources, is_standalone_glsl, paired_sources, text_of
         for d, _, names in os.walk(romfs):
             for n in names:
                 low = n.lower()
                 if low.endswith(('.mvgl', '.vert', '.frag')): gl_files += 1
                 elif low.endswith('.glsl'):
                     with open(os.path.join(d, n), 'rb') as f: gl_files += is_standalone_glsl(text_of(f.read()))
+                elif low.endswith('.bar'):
+                    gl_files += int(next(crab_sources(os.path.join(d, n)), None) is not None)
             gl_files += len(paired_sources(d, names))
     dec = decoder_archives([romfs], mains=[exefs / 'main'])
     shared = len(uepak.unreal_paks(str(romfs), inline=False, mains=[exefs / 'main'])) + len(uepak.io_shader_tocs(str(romfs)))
