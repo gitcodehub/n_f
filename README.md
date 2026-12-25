@@ -24,6 +24,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
@@ -35,6 +36,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
 - [Hades II – Nintendo Switch 2 Edition](dm/games/0400A00019DE0000/README.md)
 - [Harvest Moon: Echoes of Teradea – Nintendo Switch 2 Edition](dm/games/0400839022642001/README.md)
+- [High On Life 2](dm/games/0400410024C4E000/README.md) — opening alley first-person gameplay tested with the Mac development build
 - [HITMAN World of Assassination – Signature Edition](dm/games/04006CC0223D2000/README.md)
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
