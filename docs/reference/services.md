@@ -282,6 +282,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 22 (deterministic `1/1 → 2/1 → 2/2` barriers across account/device commits and capacity extensions, verifying zero torn states in published archives and live sender snapshots), `dm/host/tests/t_save_sync_metadata.c` (`snapshot_failure_cases`: injected `clonefile` failures on `_device`, `.size`, and `_device.size` discard partial outputs and leave the previous cloud archive and `.sync` base intact), plus plain, ASan/UBSan, and TSan runs.
 - **Found on:** no single game; codebase save-integrity audit.
 
+### Switching cloud destinations or multi-program profiles could silently roll back saves
+
+- **Symptom:** after syncing `v1` to destination A, switching to destination B and saving `v2`, and returning to destination A, `save_sync_report` reports `conflict=0` and the next save mount silently pulls `v1` over `v2` (leaving `v2` only in `<DM_SAVE>-backups`). Multi-program applications hit the same defect in ordinary play when launching a child program and returning to Program 0 or the launcher.
+- **Cause:** `<save>.sync` (`dm/host/save_sync.c` `read_base` / `write_base`) recorded only `base\t<hash>` without binding it to the cloud destination, title ID, or user slot. When returning to destination A (or switching directly to another folder holding an older save), `local == base != remote` satisfied `ss_decide`'s "only the cloud changed" branch and pulled the stale archive without asking. Separately, `hle_fs.c` (`save_sync_or_stop` and `dm_save_title`) passed `DM_GAME_ID` (the running child program's ID) instead of Program 0's shared application ID, so child programs synced their shared `DM_SAVE` to `<folder>/<child ID>/save.dmsync` while Program 0 and the Mac launcher used `<folder>/<app ID>/save.dmsync` (`DMTitleID`).
+- **Fix:** `dm_save_title()` (`dm/host/hle_fs.c`, also called by `save_sync_or_stop`) resolves the shared application identity from `dm_game_by_program(0)->id` (falling back to `DM_GAME_ID`), keeping all programs of a multi-program application aligned with `DMTitleID` and one shared cloud archive. `write_base` / `read_base` (`dm/host/save_sync.c`) canonicalize the resolved cloud file path (via `realpath` on the file or its deepest existing ancestor plus normalized trailing components, percent-encoding TSV/line delimiters) and store `cloud`, `title`, and `user` alongside `base` in `<save>.sync`. Any history missing those fields (including legacy `.sync` files) or bound to a different destination, title, or user is treated as unverified (`""`): matching local/cloud saves upgrade `.sync` silently (`SS_KEEP`), while diverged saves report `conflict=1` instead of rolling back.
+- **Check:** `dm/host/tests/t_save_sync.c` section 24 (folder switching A → B → A and A → C, symlinked folder alias, legacy `.sync` upgrade vs conflict protection, and multi-program `game_profile.tsv` runs covering Super Mario 3D All-Stars `010049900F546000`/`010049900F546001` and Switch 2 Jamboree `0100965017338000`/`0400965017338001`); `dm/host/tests/t_save_sync_metadata.c` (`destination_history_cases`: symlink/non-existent-leaf/duplicate-slash canonicalization, mismatched cloud/title/user, legacy/incomplete/duplicate `.sync`, percent/tab path escaping, cleared base), plain, ASan/UBSan, and TSan.
+- **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md) (`010049900F546000` / `010049900F546001`) and cloud-folder switching reproduction.
+
 ### A competing cloud save could be overwritten during send
 
 - **Symptom:** two senders racing on the same cloud title both succeed: the second overwrites the first's `save.dmsync` without a backup and advances its own `<save>.sync` base, so the first device's next start sees `local == base != remote` and pulls over its own progress without asking.
@@ -728,6 +736,22 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** the merged motion stream for a lone physical Joy-Con uses the sideways frame. An upright game can see that motion a quarter turn off. The docked keyboard test covers buttons and sticks.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536), on the Mac with the keyboard and `DM_KEYS`: after the fix the applet is not opened once in 220 s, and Play leads to its one-controller screen ("press the button") and into a doubles Tennis match at its serve prompt. Pokémon: Let's Go, Eevee! (`0100187003A36000`, v131072, provisional profile) reports Handheld | JoyLeft | JoyRight | Palma (`0x5a`, `main+0x1400bc`). The PR author checked docked keyboard input on the Mac with the single-Joy-Con fallback.
 - **Check:** `t_hid` (`t_unsupported_style`, `t_single_joy_fallback`, `t_style_read_snapshot`).
+
+### Old Joy-Con presses came out when the console mode changed
+
+- **Symptom:** with Joy-Cons read one by one, the first read after a switch from docked to handheld or back, or after the Joy-Cons left, reports buttons nobody is holding: every button pressed since the last change, at once.
+- **Cause:** the front end stores a Joy-Con's state twice, in its pad's merged state (`dm_pad_set_player`) and in the Joy-Con's own (`dm_joy_set`), and each keeps a latch of the presses not read yet. An npad is read from one of the two (`fill`, `fill_joy`), so the other's latch only filled. The keyboard's and the scripted presses, which a pad shown as Joy-Cons does not read, piled up the same way.
+- **Fix:** general (`hle_hid.c`): a read also drops the latches of the state it does not use (`pad_latches_drop` in `fill_joy`, and the Joy-Cons' latches in `fill`).
+- **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
+- **Found on:** reading the code.
+
+### Joy-Cons kept playing behind an offline web page
+
+- **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.
+- **Cause:** `dm_input_hold` was checked in `fill`, after its return for Joy-Con npads: `fill_joy` never looked at it. The hold also cleared every latch of unread presses but the Joy-Cons'.
+- **Fix:** general (`hle_hid.c`): `fill_joy` reports no buttons and centred sticks under the hold, still connected, as `fill` does, and `dm_input_hold` clears the Joy-Cons' latches with the others.
+- **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
+- **Found on:** reading the code.
 
 ### A controller applet that does not take Handheld
 
@@ -1345,6 +1369,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the Mac front end uses its existing keep-focus behavior by default when a key script or control file is configured. This keeps desktop key-window changes from interrupting scripted gameplay. `DM_FOCUS_KEEP=0` makes scripted runs follow desktop focus for lifecycle tests. Minimizing still reports Background, and the applet layer still reports its own focus changes.
 - **Found on:** [Borderlands 2: Game of the Year Edition](../../dm/games/010096F00FF22000/README.md).
 - **Check:** `t_front_input` covers the script defaults and explicit overrides. On the rebuilt Mac development host, Finder took desktop focus during the unskipped intro and remained active through class selection. Confirmation reached `SGS_Started` with a pawn. The strap guide still reported its applet open and close. `t_oe` passed its applet focus checks.
+
+### The Home quit prompt keeps the game out of focus after another app is clicked
+
+- **Symptom:** on the Mac with [Controllers in the background](../settings.md#controllers-in-the-background) on (`DM_PAD_BACKGROUND=1`), another app is clicked while the Home button's quit prompt is open. The prompt closes, but a game that pauses or mutes itself out of focus stays so while the controller plays on, until its own window is clicked. The log shows `quit prompt closed, the window lost the focus` with no `oe focus state → 1` after it.
+- **Cause:** the opening prompt tells the game that it is out of focus (`dm_focus_set(2)`) and releases the controllers. Closed with B or Home it gave both back; closed by the window (`hq_close`: another app, a dialog of the game's) it gave back neither, right only when the game loses its focus with the window. With background controllers it does not (`g_focus_keep`), so nothing else set the state. The other way round, a click on the window of a game played in the background told the game that it was in focus with the prompt still open.
+- **Fix:** `front_mac_focus_state` (`front_mac_input.h`) derives Horizon's focus state in one place from window key/minimized/modal state, `g_focus_keep`, and whether the Home quit prompt is open. `hq_close` runs after `input_sync`, syncs focus through that helper, and re-reads controllers when `g_in.pad_on` is still on; window key/minimize observers and `hq_changed` all sync through the same helper, so clicking the game window leaves focus with an open prompt.
+- **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
+- **Found on:** reading the code; no game run.
 
 ### A foreground applet leaves an AlwaysSuspend game running
 
