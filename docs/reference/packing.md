@@ -111,11 +111,18 @@
 - **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v2` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv` and diffed against GitHub's `pso_manifest.tsv.gz`; `merge_prewarm_seeds.py` also still imports existing `# prewarm-filtered-v1` files); validate against available local shader maps when present, and when no local map is available allow filtered captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#180) (update map mismatch) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (cross-game manifest contamination).
 
+### A fresh survey describes a different update from the one selected
+
+- **Symptom:** with several versions in the folder, `--survey-only -p v<N>` reports the latest update. A first build can then say `cached provisional profile describes` that update even though it just wrote the profile.
+- **Cause:** the survey always used the last update in version order. Only the later packing step looked at `-p` or `PACKAGE`.
+- **Fix:** choose from the available versions before reading the manifest and code, using the highest version number by default. Mark that input in the report and put its version in the provisional profile. A NUP base with only RomFS can supply an update's files. Skip it when looking for a matching executable and report the missing code if the base itself is selected. Keep checking a reused profile against the selected version.
+- **Found on:** the layered NUP in `test_nsp_nup.py` with updates v458752, v917504 and v1376256.
+
 ### A NUP or a dump of a game with no profile stops before the survey
 
 - **Symptom:** `[RED] a NUP packs only a game with a profile, and <title ID> has none: the survey that makes a provisional profile reads NSPs`, or the same line for a dump folder ([issue #1265](https://github.com/seedds/nxnative/issues/1265)). A folder holding `exefs/` and `romfs/` directly, or only `updates/<version>/`, was not taken for a dump at all: the script asks for `prod.keys`, then stops with `no NSP with a readable title ID`.
 - **Cause:** the survey and the build ID lookup (`same_build`) ran `nx_extract --manifest`, which reads NSPs. `pack_dump.is_dump` asked for `base/exefs/main.npdm`.
-- **Fix:** each source leaves the same files for the survey: `survey_nup` reads the newest version from the container (its ExeFS, a RomFS manifest in `nx_extract`'s format: path, size, first 32 bytes, `Nup.head` inflating only those; the NROs whole and the control data), and `survey_dump` from the folder, whose name names the game, as a dump has no control data. `same_build` reads main from the container or the folder. A dump may have no `base/` when an update's folder holds code and a RomFS, and `exefs/` and `romfs/` directly in the folder, as `nup extract` writes them, count as `base/`: version 0, so a profile that registers another version packs them from a derived profile.
+- **Fix:** each source leaves the same files for the survey: `survey_nup` reads the selected version from the container (its ExeFS, a RomFS manifest in `nx_extract`'s format: path, size, first 32 bytes, `Nup.head` inflating only those; the NROs whole and the control data), and `survey_dump` from the folder, whose name names the game, as a dump has no control data. `same_build` reads main from the container or the folder. A dump may have no `base/` when an update's folder holds code and a RomFS, and `exefs/` and `romfs/` directly in the folder, as `nup extract` writes them, count as `base/`: version 0, so a profile that registers another version packs them from a derived profile.
 - **Found on:** Star Fox (`0400E88025B1A000`, update v131072; no profile in the repository then), The Legend of Zelda: Ocarina of Time (`0400486024DEC000`, issue #1265) and [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md), whose dump holds `updates/131072/` alone.
 
 ### A damaged file in a NUP or a dump has no hash to fail
@@ -911,11 +918,11 @@
 
 ### A generated profile omits the OpenGL library from the app
 
-- **Symptom:** the Mac or iOS build reports that it translated the OpenGL shaders for an NVN game, but the installed app has no supplemental GL library and its OpenGL draws are missing.
-- **Cause:** the packer generates a working profile when the registered profile has no committed NVN shader map. That derivation copied the build and settings but dropped `gl_capture.tsv`. Both packers use the list to decide whether the game needs the GL library alongside its NVN shaders.
-- **Fix:** a shader-only derivation keeps the registered GL capture list. A derivation for another build still starts without it. Refreshing copied files updates or removes the list without discarding the generated NVN shader tables.
-- **Check:** `test_nsp_incremental` covers copying, updating, removing and excluding the list for another build.
-- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md), during app packaging.
+- **Symptom:** the Mac or iOS app lacks the supplemental OpenGL library for an NVN game despite a previous GL capture. Rebuilding a derived profile after a prewarm list update can also repeat the GL capture.
+- **Cause:** both packers look for `gl_capture.tsv`. A shader-only derivation dropped the registered list. For an unregistered build, refreshing copied files discarded the list generated during that build's GLSLC boot. With the NVN capture cached, the missing GL shaders in `logs/glslc_capture.log` usually triggered another boot. Without that log the packer could miss GL altogether. If the list survived but the captured files were gone, the GL boot lost the default button presses.
+- **Fix:** a shader-only derivation follows updates and removals of the registered list. A different build starts without that list and records its own stages. When the split key still matches, `derive_profile` keeps that generated list alongside the NVN tables. A provisional or derived build uses the default presses even when recapturing a listed stage, while registered builds (including shader-only derivations) do not. An explicit `gl_capture_route` still takes precedence.
+- **Check:** `test_nsp_incremental` covers changes to the registered list, its exclusion from another build, keeping a derived build's generated `gl_capture.tsv` across copied-file refreshes (and wiping it when split inputs change), and passing default keys on recapture for derived/provisional builds only (with `gl_capture_route` taking precedence).
+- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md) during app packaging (shader-only derivation). The copied-file refresh and recapture cases were reproduced with packer fixtures.
 
 ### A program of a multi-program game mounts the wrong DLC
 
@@ -984,6 +991,14 @@
 - **Cause:** the window runs in the launcher's process (`dm/mac/Launcher.swift`). `finish` ordered the window out and stopped `NSApp.run`; then `launcher.c` started the host and blocked in `waitpid`, so the main thread never ran another run-loop pass. A window's order-out is committed only at the end of such a pass, and its default fade-out runs over several passes, so the window never left the screen. With the run loop kept running, the same order-out took effect at once.
 - **Fix:** `finish` sets the window's `animationBehavior` to `.none` before the order-out, and `dm_mac_launcher` calls `CATransaction.flush()` after `run()` returns, before it hands back to `launcher.c`. Neither alone was enough. Check: a copy of the window with a timed Play and a `CGWindowListCopyWindowInfo` probe while the thread then blocks; the window was still listed 2 and 4 s after Play before the fix, and gone 3 times in 3 after it. `test_launcher_storage.py` and `test_nsp_mac_app.py` pass.
 - **Found on:** the Mac app of [Breath of the Wild](../../dm/games/01007EF00011E000/README.md); applies to every Mac app.
+
+### The Mac GUI's game page writes old choices over the game's
+
+- **Symptom:** with a game's page left open in `NxNative.app` while the game runs, one click on a cheat there turns the cheats switched on in the game off again (and those switched off on), also in the running game. **Save Preferences**, or Return in a field nobody changed, turns cloud saves off after a folder was chosen in the game's own settings window; LAN peers and the controller and keyboard maps can go back to old values the same way.
+- **Cause:** `GameDetailView` read the choices and the cheat list once, when it opened. A click wrote `<build ID>.enabled` whole from that list, though the host rewrites the file on every toggle in the game, and **Save Preferences** wrote all four fields, changed or not; an old empty field removes its key.
+- **Fix:** `CheatsStore.setCheat` reads the files again and changes the one cheat. A `SavedField` keeps the saved value beside the text, so only text the player changed is written. The page reads everything again when its game ends and when the app comes to the front, and leaves text that is not saved yet alone (**Save env.txt** and **Reset to Tested Defaults** dropped it before).
+- **Check:** `swift test --package-path gui`: `testCheatClickKeepsWhatTheGameChangedSinceThePageLoaded`, `testSavePreferencesKeepsWhatTheGamesSettingsWindowSaved`.
+- **Found on:** reading the code; applies to every game started or set up beside its open page. No player report is known.
 
 ### A reused Mac app reports an earlier source commit
 

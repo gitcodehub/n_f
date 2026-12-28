@@ -149,6 +149,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Bravely Default Flying Fairy HD Remaster](0400DC401FCE6000/README.md) | `0400DC401FCE6000` | v131072 (Mac opening verified) | 19.3.7 (Ounce) | Unity 6000.0.28f1 IL2CPP, CRIWARE | NVN2 | — |
 | [BRAVELY DEFAULT Ⅱ](01006DC010326000/README.md) | `01006DC010326000` | 1.0.0 (base) | 10.4.0 | Unreal Engine 4.23, CRIWARE | NVN | [60 fps target](01006DC010326000/README.md#frame-rate) |
 | [Bridge Constructor Portal](010016E004796000/README.md) | `010016E004796000` | 1.1 | 8.3.2 | Unity 2019.1.14f1 IL2CPP, FMOD | NVN | — |
+| [BRIGANDINE ABYSS](040010002804A000/README.md) | `040010002804A000` | 1.0.2 (Switch 2, Mac opening battle verified) | 20.5.28 (Ounce) | Unreal Engine 5.7.1, Bink 2, Oodle, NintendoSDK_movie | NVN2 | [60 fps target](040010002804A000/README.md#frame-rate) |
 | [Brotato](01002EF01A316000/README.md) | `01002EF01A316000` | 1.1.15.4 | 20.5.17 | Godot 3.6.1 (Seaven) | NVN | — |
 | [BUSTAFELLOWS season2](0100F6F0207CC000/README.md) | `0100F6F0207CC000` | 1.0.3 (Mac opening verified) | 18.3.5 | Unity 6000.0.25f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | — |
 | [Burnout Paradise Remastered](0100DBF01000A000/README.md) | `0100DBF01000A000` | 1.0.0 (base) | 9.3.0 | Criterion's engine | NVN | — |
@@ -325,6 +326,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hollow Knight: Silksong](010013C00E930000/README.md) | `010013C00E930000` | 1.0.30000 | 20.5.8 | Unity 6000.0.50f1 IL2CPP | NVN | 60 fps target, [120 fps option](010013C00E930000/README.md#frame-rate) |
 | [Hollow Knight: Silksong – Nintendo Switch 2 Edition](040013C00E930000/README.md) | `040013C00E930000` | 1.0.30000 (Mac opening tested) | 20.5.14 (Ounce) | Unity 6000.0.50f1 IL2CPP, FMOD | NVN2 | — |
 | [Horizon Chase 2](0100001019F6E000/README.md) | `0100001019F6E000` | 1.6.9 (Mac opening race verified) | 14.3.1 | Unreal Engine 4.27, FMOD | NVN | [60 fps target](0100001019F6E000/README.md#frame-rate) |
+| [HOT WHEELS INFINITE RUSH](0400DBB02626E000/README.md) | `0400DBB02626E000` | 1.0.9 (Switch 2, Mac opening driving verified) | 20.5.15 (Ounce) | Unreal Engine 5.7.4, Wwise, Oodle, NintendoSDK_movie, EOS | NVN2 | [60 fps target](0400DBB02626E000/README.md#frame-rate) |
 | [Hyper Light Drifter - Special Edition](01003B200B372000/README.md) | `01003B200B372000` | 1.3.1 (Mac opening verified) | 4.5.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Hyperdimension Neptunia Unlimited](01005A901EE3E000/README.md) | `01005A901EE3E000` | 1.03 (Mac opening verified) | 21.4.4 | Unity 6000.3.13f1 IL2CPP, CRIWARE, FMOD, NintendoSDK_movie | NVN | [60 fps target](01005A901EE3E000/README.md#frame-rate) |
 | [Hyrule Warriors: Age of Calamity](01002B00111A2000/README.md) | `01002B00111A2000` | 1.3.0 | 9.6.0 | Koei Tecmo's KTGL | NVN | [60 fps target](01002B00111A2000/README.md#frame-rate) |

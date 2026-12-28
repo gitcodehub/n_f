@@ -217,6 +217,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 6b (restart within `QUIET_MS` keeps progress and sends it, failed-fetch latch, non-conflict `SS_PULL` with stale `local:<hash>` emits no `[RED]` or wrong log, unused choice still resolves a conflict) and `dm/host/tests/t_oe.c` (`plan_checks`: unused choice and `offline` preserved; consumed `cloud:<hash>` and `local:none` retired to `ask` across `ExecuteProgram` and `RequestToRelaunchApplication`). No game was run.
 - **Found on:** reading the code ([PR #4497](https://github.com/seedds/nxnative/pull/4497)). Games that restart or switch programs: [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (`oe::RequestToRelaunchApplication`), [DELTARUNE](../../dm/games/0400303021AAC000/README.md) (`oe::RestartProgram`), and multi-program titles (`oe::ExecuteProgram`).
 
+### A save extended before its mount hid the cloud's newer save
+
+- **Symptom:** the game was played further on another device and nothing on this one; the launcher reports no conflict, yet the game starts with this device's old save. The log says `save sync: both changed: …`, and the next start asks which save to keep. Without a front end that asks, or for a user other than the picked one, it says `… is the newer of two that both changed: it goes to the cloud`: the old save replaces the cloud's newer one, which is then only in `save-backups/<date> cloud`.
+- **Cause:** a game may call `fs::ExtendSaveData` before it mounts its save. The cloud's save came in at the first mount only, while `save_size_extend` (`hle_fs.c`) wrote `<save>.size` at once. That record is part of the save's hash, and its date counts as the save's, so the mount found a save that had changed here too, and a moment ago (`ss_decide`). In the same way a first start on a new device lost the extension it had just been granted (the pull replaced the record), and after a pull cut short before its size records moved, the new record was not the one the journal names: the save was refused at that start and every later one.
+- **Fix:** general: `save_size_extend` runs the first mount's step (`save_sync_or_stop`) before it reads or writes the record. It still runs once per user and start, so the mount that follows gets its answer. An interrupted pull is put back first, the size is compared with that of the save that came in, and the extension goes out as any later change does. The store's lock is then held as after a mount, no longer given back in between.
+- **Limits:** the wait for the cloud's copy (10 s at most) is at this call when it comes first. `GetSaveDataSize` before both still answers with this device's size: it changes nothing, and syncing there would settle conflicts for users the game only asks about. When the cloud cannot be read at that moment, the extension counts as a change of this device's, as before.
+- **Check:** `dm/host/tests/t_save_sync.c` section 20b (two devices; a front end that asks, none, a larger size than the cloud's, user 2, the device save, a new device, a pull cut short): 13 of its checks fail with the record written first. No game and no iCloud Drive was run.
+- **Found on:** reading the code; no player report known. [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) and [Summer Pockets REFLECTION BLUE](../../dm/games/0100273013ECA000/README.md) call `ExtendSaveData`; whether before the mount was not checked.
+
 ### No save in the cloud is not an empty cloud for a device that synced one
 
 - **Symptom:** a device that already synced a save to the cloud folder sees no `<title>/save.dmsync` there (the cloud save was removed, a different folder was picked after an iPhone reinstall broke the bookmark, or iCloud has not listed the file yet), and Play sends this device's save without asking and with no backup of anything not yet listed.
@@ -242,6 +251,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `CloudSaves.m` retains the exact URL that successfully started access and stops access when the selection is replaced, cleared, or no longer resolves. The launcher disables folder changes during the prelaunch save check so it can finish using the selected folder.
 - **Found on:** code review of the shared iOS launcher. The grant lifecycle was checked with synthetic URLs and bookmarks.
 
+### A cloud-save folder changed during the Mac's check was never compared
+
+- **Symptom:** in a Mac app's settings window, a **Cloud saves** folder that holds another save is chosen while "Checking the cloud save…" shows. The game starts with this Mac's save without asking which one to play, and does not sync it. The log has `conflict=0` in the launcher's `save sync:` line, then `both changed: the cloud's save …; playing on with this device's`.
+- **Cause:** `start()` (`dm/mac/Launcher.swift`) reads the folder once and compares that one, while `launcher.c` reads it again for the host after Play. The User row was locked in between, `CloudSavesRow` was not. No save is lost: with `ask`, or a choice that names the old folder's save, the host replaces neither, and the next start asks.
+- **Fix:** the row is disabled while the check runs, as the User row and the iPhone launcher's Cloud saves row are, and can be used again when the check ends. The other settings stay open: they are not part of the comparison, and Play takes them as they are when the game starts.
+- **Limits:** the folder written into the app's preferences by another program during the check is still not compared.
+- **Check:** `test_launcher_storage.py` (`checkCloudSavesDuringPlay`): the real window off the screen, a real check held open, a folder without a question, one with, and one that cannot be read.
+- **Found on:** reading the code.
+
 ### A failed pull deleted this device's save
 
 - **Symptom:** `[RED] save sync: bringing the cloud's save in failed (errno=…): playing on with this device's`, and the game starts with the cloud's save; this device's is in neither its save folder nor `<save>-backups`.
@@ -262,7 +280,7 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `[RED] fs mount save data …: save … is in use by another process` (or `[RED] save sync: save … is in use by another process: not mounted` / `deferring post-exit send`). Previously, launching a second host on the same `DM_SAVE` (or racing the Mac launcher's post-exit upload) deleted the first process's live `.work`/`.new`/`.sync-tmp`/backup-staging directories, ran pull recovery mid-pull, or clobbered `.size.tmp`.
 - **Cause:** neither `hle_fs.c` (`mount_impl`, `save_size_extend`) nor `save_sync.c` (`save_sync_mount`, `save_sync_after_exit`) coordinated cross-process ownership of a save store before deleting staging trees, running recovery, or writing capacity records.
-- **Fix:** `save_store_acquire` / `save_store_acquire_temp` (`dm/host/save_sync.c`) acquire a nonblocking, OS-released `flock(LOCK_EX | LOCK_NB)` on a stable sibling file `<base>.lock` opened with `O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW` (left in place on release so concurrent openers always synchronize on the same inode). The primary account save, device save (`<DM_SAVE>_device`), and their `.size` records share `<DM_SAVE>.lock`; additional local users (`_user2`…) take independent `<DM_SAVE>_user<N>.lock` files. An in-process table keyed by `(st_dev, st_ino)` reuses ownership across same-process mount aliases and dual account/device mounts while keeping the lock held through background cloud sending; a `pthread_atfork` child handler drops inherited descriptors after `fork()`, and a hand-over by `execve` (`oe::ExecuteProgram`, `hle_oe.c` `prog_exec`) calls `save_store_release_all` first. `O_CLOEXEC` alone is not enough there: XNU builds the new image a descriptor table without the close-on-exec entries (`fdt_fork`) and drops the old table's references only when the old process is torn down (`fdt_invalidate`), which can be after the new image runs, so its mount found the store in use. A release unlocks (`LOCK_UN`) before it closes: a child another thread is spawning holds a copy of the descriptor until its exec, and `close` alone left the lock with that copy, so the next acquire was refused as in use. Pre-mount `ExtendSaveData` / `ExtendDeviceSaveData` and the Mac launcher's `save_sync_after_exit` acquire ownership transiently when not already held (and `save_sync_after_exit` defers if another host owns the store). Contention returns Horizon's `ResultTargetLocked` (`0xE02`) without calling `die()`, falling back to read-only, or latching `save_sync_mount`.
+- **Fix:** `save_store_acquire` / `save_store_acquire_temp` (`dm/host/save_sync.c`) acquire a nonblocking, OS-released `flock(LOCK_EX | LOCK_NB)` on a stable sibling file `<base>.lock` opened with `O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW` (left in place on release so concurrent openers always synchronize on the same inode). The primary account save, device save (`<DM_SAVE>_device`), and their `.size` records share `<DM_SAVE>.lock`; additional local users (`_user2`…) take independent `<DM_SAVE>_user<N>.lock` files. An in-process table keyed by `(st_dev, st_ino)` reuses ownership across same-process mount aliases and dual account/device mounts while keeping the lock held through background cloud sending; a `pthread_atfork` child handler drops inherited descriptors after `fork()`, and a hand-over by `execve` (`oe::ExecuteProgram`, `hle_oe.c` `prog_exec`) calls `save_store_release_all` first. `O_CLOEXEC` alone is not enough there: XNU builds the new image a descriptor table without the close-on-exec entries (`fdt_fork`) and drops the old table's references only when the old process is torn down (`fdt_invalidate`), which can be after the new image runs, so its mount found the store in use. A release unlocks (`LOCK_UN`) before it closes: a child another thread is spawning holds a copy of the descriptor until its exec, and `close` alone left the lock with that copy, so the next acquire was refused as in use. Pre-mount `ExtendSaveData` / `ExtendDeviceSaveData` take persistent ownership as mounts do (running `save_sync_or_stop` first), while the Mac launcher's `save_sync_after_exit` acquires ownership transiently when not already held (and defers if another host owns the store). Contention returns Horizon's `ResultTargetLocked` (`0xE02`) without calling `die()`, falling back to read-only, or latching `save_sync_mount`.
 - **Check:** `dm/host/tests/t_save_sync.c` section 21 (two processes on APFS: A holds primary+alias+device+RO+extend and writes `A`, B fails with `ResultTargetLocked` on mount/device/RO/extend and `save_sync_after_exit` defers while B succeeds on user 2 and an independent save root, A commits `A` and exits, B and launcher acquire cleanly; `SIGKILL` crash release; pre-mount capacity extension; release then `execve`, the next image mounts), `t_fs`, `t_fs_case`, `t_fs_commit_list`, `t_fs_mutation`, `t_save_sync_metadata`, and `t_account_save` (plain, ASan/UBSan, and TSan). `dm/host/tests/t_save_store_locks.c`: a released store, and the cloud folder's lock after a conditional store, are free at once while other threads spawn children.
 - **Found on:** no single game; codebase save-integrity audit.
 
@@ -753,12 +771,37 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_joycon_presses_once`): each press read once, docked, handheld and docked again, then with the Joy-Cons gone; a press between two reads still arrives. No controller was used.
 - **Found on:** reading the code.
 
+### Old presses came out in the first read of a player who had just joined
+
+- **Symptom:** the first read of a player who joins, or whom the game starts to take, reports buttons nobody is pressing: in the join screen or menu that asked for them, player 2 readies up or backs out alone.
+- **Cause:** a press waits in a latch until a read takes it, so that one shorter than a frame is not lost. While no npad delivers a controller, nothing takes them: a player past the game's supported npads or left out by the controller applet, the half of a split Joy-Con pair without an npad, a controller that left before the game had read it. The first read after that had every button pressed since. A game that went from two players to one got player 2's as player 1's.
+- **Fix:** general (`hle_hid.c`): `styles_sync`, which runs at every such change, notes which player's npads deliver each controller and Joy-Con (`g_readers`) and drops the latches where that changed. A button still down is read, a player whose reader stays keeps the presses not read yet, and a front end reports the press that joins after the join, so the game gets that one. Reads do no new work.
+- **Limits:** a player on an npad the game supports all along but does not read (a menu for player 1 only) still brings the presses made meanwhile; the host cannot tell this from a slow frame.
+- **Check:** `t_hid` (`t_unread_presses`): seven ways to become a player, and taps kept across changes around their player. No game or controller was used.
+- **Found on:** reading the code.
+
 ### Joy-Cons kept playing behind an offline web page
 
 - **Symptom:** while one of the game's offline web pages is up (`hle_web.c`), Joy-Cons read one by one still play the game behind it, and a press made for the page can reach the game after it closes. Every other controller is held.
 - **Cause:** `dm_input_hold` was checked in `fill`, after its return for Joy-Con npads: `fill_joy` never looked at it. The hold also cleared every latch of unread presses but the Joy-Cons'.
 - **Fix:** general (`hle_hid.c`): `fill_joy` reports no buttons and centred sticks under the hold, still connected, as `fill` does, and `dm_input_hold` clears the Joy-Cons' latches with the others.
 - **Check:** `t_hid` (`t_joycon_hold`): a pair, both halves of a split pair, and a press made while the game does not read. No controller was used.
+- **Found on:** reading the code.
+
+### The button that closes an offline web page also acts in the game
+
+- **Symptom:** B closes one of the game's offline web pages (`hle_web.c`), such as its manual, and the game's own menu behind it goes back a step too; A on the page's button also confirms something in the game.
+- **Cause:** the page ends on the press, so `dm_input_hold(0)` comes while the button is still down. It dropped the presses the game had not read, not the buttons held. The game had read none while the page was up, so its next read was a new press.
+- **Fix:** general (`hle_hid.c`): when the hold ends, each source (keyboard, controller, Joy-Con, script) keeps the buttons it holds apart (`src_wait`, `BTN_WAIT`). Such a button counts again once its source has reported it let go; other buttons, other players and the sticks count at once. The front ends report a controller's whole state at every change, so clearing the button alone would bring it back with the next move of a stick. A read takes the hold's state before the buttons, so one that is under way as the page ends reports nothing.
+- **Check:** `t_hid` (`t_hold_end`): ten sources, let go and pressed again between two reads, a second page, a controller that leaves with the button down. No game or controller was used.
+- **Found on:** reading the code.
+
+### On iPhone and iPad, controller presses made behind the software keyboard, the user selector or an error reach the game
+
+- **Symptom:** a button pressed on a controller while one of these boxes is up acts in the game: at once in a game that reads its controllers on another thread, else as the box closes. A name field can open its keyboard again right after OK, from the A that opened it.
+- **Cause:** the box blocks only the guest thread that opened it. `front_ios.m` released the controllers once, as the box came up; every report after that (`DmGamepad.m`) reached the host as usual, an A still held included. On the Mac, `input_modal_begin` keeps the controllers away while the box is up. An offline web page holds the input in the host, but `dm_input_hold` was on or off, for one user.
+- **Fix:** general: `ShowKeyboard`, the inline keyboard (`hle_swkbd.c`), the user selector (`hle_account.c`) and the error applet (`hle_err.c`) hold the input while the front end shows their box, on both platforms, and `dm_input_hold` counts, so a box over a web page, or two boxes of two threads, give the input back when the last one ends. Where no box is shown (no window, `DM_KBD`, the selector and errors under `DM_KEYS` or `DM_CTL`), nothing is held. The controller applet's prompt (`front_ctrl_support`) keeps its own way.
+- **Check:** `t_hid` (`t_applet_boxes`) opens the four through their real take-overs, with a stand-in for the front end's box that presses a controller's buttons. No iPhone or iPad was used.
 - **Found on:** reading the code.
 
 ### One half of a split Joy-Con pair changed player when another controller joined or left
@@ -1055,6 +1098,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host's six-axis handles use the console's numbering too (`six_style_index`, `six_style_bit` in `hle_hid.c`; devices 0 to 2 for every style, as SDKs differ in the device they give; a style set of several styles gets the one the npad is shown in; the stored calibration of device 2 is device 0's), so the SDK's handles and the host's read the same everywhere; `t_hid.c` checks both kinds, player 2's npad and a split pair's left and right Joy-Cons.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536).
 
+### A moving Joy-Con reports that it is at rest
+
+- **Symptom:** `IsSixAxisSensorAtRest` returns true for a turning Joy-Con on the second npad of a split pair, reads the wrong half (the merged stream) for the left Joy-Con of a pair, or reports motion on a paused/detached half or disconnected handle while its own samples are flat.
+- **Cause:** `h_hid_SixRest` looked up the player with `player_of` and read the merged motion stream (`motion_live`) without checking handle connectivity. The second npad of a split pair has no separate player (`player_of` returns `-1`), real Joy-Con front ends feed per-half motion into `g_joy_motion` and only one side into the merged stream, and disconnected handles bypassed `six_connected`.
+- **Fix:** gate `h_hid_SixRest` on `six_connected(*h)` and resolve the stream via `npad_resolve` and `six_stream` (as `six_states` and `GetNpadImuSamples` do). Read the latest fresh gyro via `motion_copy` without advancing sample playback, and apply player 1's shake only to handles where `ref.kind < KIND_DUAL`.
+- **Check:** `t_hid` (`t_six_rest_joycon`) covers split pairs (`0x6`, `0x10107`), independent left/right motion on an intact pair (`0x5`, `0x10005`), paused and detached halves, single Joy-Con shown as a pair, merged 1P pairs, disconnected/null/console handles, and player 1 shake on FullKey vs Joy-Con handles.
+- **Open:** physical Joy-Con pair verification is pending.
+- **Found on:** host HID code inspection and [t_hid.c](../../dm/host/tests/t_hid.c) fixtures ([PR #4564](https://github.com/seedds/nxnative/pull/4564)).
+
 ### The Npad IMU sample holds the acceleration first
 
 - **Symptom:** a Switch 2 game's motion calibration never completes and, with a real controller, what it moves turns by itself in circles while the controller lies still: Nintendo Switch Sports Resort's "place the Joy-Con on a flat surface" ends after 30 s with "No se ha podido completar la calibración" every time, and its paddle spins. A probe on the fusion's output sample (`DM_PROBE=sdk:6d7118@x22+0x40`: `GetUnbiasedAcceleration` z, then `GetUnbiasedAngularVelocity` in deg/s) reads an acceleration of 0 G and an angular velocity of about +560 deg/s about z with a flat sensor and no controller.
@@ -1264,6 +1316,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) (SDK 12.3.3, Koei Tecmo's KTGL).
 - **Two-argument `InitializeGesture`:** SDK 20.5.15 has an overload `nn::hid::InitializeGesture(int, int)`, whose SDK body opens the hid service and aborts in `sm::Initialize` (Result 0xe15) on the host; it is taken over as the other one is ([PRAGMATA](../../dm/games/0400C76024710000/README.md)).
 
+### A tap lost after a two-finger gesture
+
+- **Symptom:** in a game that takes its taps from `hid::GetGestureStates` (as [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) does), one tap after a pinch (or any touch of two or more fingers) does nothing; the tap after it works. `DM_TOUCH_LOG=1` shows type 2 (Cancel) as the last gesture entry after the fingers left, with no type 0 (Idle) after it, then type 3 (Touch) without attribute 0x10 and type 2 again for the lost tap.
+- **Cause:** when the finger count changes, `gesture_sample` (`hle_touch.c`) writes a Cancel and starts over at the next sample. Every other entry that ends a gesture forces one more step, which writes Idle; this one did not. With no finger left at the next sample nothing had changed, so the Cancel stayed the newest entry, and the next touch, however much later, counted as part of the cancelled gesture: no IsNewTouch, and a Cancel instead of a Tap when it lifts. yuzu does not force that step either, but it samples every 4 ms and so nearly always sees the last finger alone first; the host samples when the game reads, a frame apart. With 60 reads a second and fingers that lift 15 ms apart, 90 of 100 following taps were lost.
+- **Fix:** the Cancel of a changed finger count forces the next step as the others do. A finger still down then starts its Touch as before; no finger gives Idle. For every game.
+- **Check:** `t_gesture` lifts two and three fingers a read apart, keeps one down after the Cancel and adds a late second finger; 5 of its checks fail without the fix. Not run in a game.
+- **Found on:** reading the code.
+
 ### Pinching with the Mac mouse
 
 - **Symptom:** a handheld game asks for a pinch to zoom out, but a mouse drag moves the camera instead. On a MacBook trackpad a right-drag is hard or impossible to do, and a two-finger pinch did nothing.
@@ -1276,9 +1336,17 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** a game started docked takes no touch after it is switched to handheld (the in-game menu on the iPad, `DM_OE_SCRIPT=opmode=0@…` on the Mac), though `DM_TOUCH_LOG=1` logs its reads with the touch points. Started handheld, the same game takes taps.
 - **Cause:** docked reads of `GetTouchScreenState(s)` were numbered from the npad sampling counter (from 65536) and handheld reads from `hle_touch.c`'s own count (from 1). Unity's touch reader takes a state only if its sampling number is above the last one it took, and it takes the docked reads' empty states too (Aokana `main+0xd2bde0`; the last number is cleared at init, `main+0xd2b588`, and stored at `main+0xd2bdec`). After the switch every handheld state fell below the docked numbers and was dropped. Started handheld and then docked and back, the same happened.
-- **Fix:** `hle_touch.c` numbers the states of both modes from its one count: every state `touch_read` (`hle_hid.c`) returns comes from a `touch_fill_n` sample, made with `points` 0 in console mode, which gives an empty state with the next number and leaves the fingers (their Start and End) for the next handheld sample. `DM_TOUCH_LOG` prints the number the game sees. For every game.
+- **Fix:** `hle_touch.c` numbers the states of both modes from its one count: every state `touch_read` (`hle_hid.c`) returns comes from a `touch_fill_n` sample, made with `points` 0 in console mode, which gives an empty state with the next number and leaves the fingers (their Start and End) for the next handheld sample; the ones lifted before the game saw them are forgotten when the mode changes ([Old taps at the switch to handheld mode](#old-taps-at-the-switch-to-handheld-mode)). `DM_TOUCH_LOG` prints the number the game sees. For every game.
 - **Check:** `dm/host/tests/t_touch.c` reads in console mode between handheld reads (an empty state with the next number, the Start of a finger pressed meanwhile kept), and `dm/host/tests/t_hid.c` (`t_touch_sampling`) reads docked, handheld, docked and handheld again through both `GetTouchScreenState` and `GetTouchScreenStates` (points asked for in handheld mode only; since [Touch samples on a 4 ms grid, with a history](#touch-samples-on-a-4-ms-grid-with-a-history), a read reaches `touch_fill_n` at most once per 4 ms in either mode, or on a mode change). In Aokana on the Mac (the PR author's runs, headless, a tap every 1.5 s from 20 s, with the first form of the fix, which numbered both modes from the npad counter): a tap during the opening movie stops it and the title comes up, before the fix only when started handheld; with it, also started docked and switched with `DM_OE_SCRIPT=opmode=0@12`, and started handheld, docked at 12 s and back at 24 s. Not run on the iPad.
 - **Found on:** Aokana - Four Rhythms Across the Blue (`0100990011866000`, Unity 2018.4.22f1 IL2CPP; profile in PR #1372), on the iPad: started docked, then handheld and Tap in the in-game menu, and no tap reached the game.
+
+### Old taps at the switch to handheld mode
+
+- **Symptom:** in Console mode (the in-game menu on the iPhone) a touch on the picture rightly does nothing; back in handheld mode the game acts on it at its first read, as a tap at that place, however long ago it was.
+- **Cause:** `hle_touch.c` latches a press until the game has seen it, so that a tap made and lifted between two reads is not lost. In console mode no read takes a finger, so a tap made there stayed latched, for the touch screen (a lifted finger whose Start was never reported) and for the gestures (`pend`), and came out at the first handheld read.
+- **Fix:** `dm_set_opmode` (`hle_oe.c`) calls `dm_touch_mode_change` (`hle_touch.c`) before it changes the mode: fingers lifted before the game saw them are forgotten. It works from the mode change and not from the console-mode reads, because a game may stop reading touches in console mode, and `touch_read` also asks for samples without points to fill the history at startup, which must keep a latched press ([Touch history starts at initialization](#touch-history-starts-at-initialization)). A finger still down keeps its Start for the first handheld read, and one the game has already seen still gets its End; its gesture, if no finger is left, ends as a Cancel instead of a late Tap. For every game.
+- **Check:** `t_oe` (`dm/host/tests`, with the real `hle_touch.c`) changes the mode around taps, fingers held and fingers lifted and pressed again, for a game that reads the touch screen in console mode and one that does not; 14 of its checks fail without the fix. Not run in a game or on an iPhone.
+- **Found on:** reading the code.
 
 ### Touch samples on a 4 ms grid, with a history
 
@@ -1403,6 +1471,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
 - **Found on:** reading the code; no game run.
 
+### The Home quit prompt stays over the game when its controller goes away
+
+- **Symptom:** on the Mac, holding Home (the logo button) opens the quit prompt, and the controller then switches off, runs out of battery or loses its link. The prompt stays over the game: no key or click closes it, the game stays out of focus and reads no controller, also not a raw HID pad that is still connected. The log shows `Home held, quit prompt open`, then `disconnected`, with no `quit prompt closed` after it. Another controller's B, the same controller coming back, or another app in front ended it.
+- **Cause:** the prompt moves on only when a controller reports (`hq_poll`), and a controller that has gone reports nothing. The controller applet's prompt was stepped at a disconnect, this one was not. Holding the logo button is also how some pads are switched off, so the hold that opens the prompt can take its pad away.
+- **Fix:** `hq_buttons` (`front_mac.m`) reports both the buttons and whether any connected controller can answer the prompt (`can`), reading only `GCController`s with a live `valueChangedHandler`, Switch 2 Pro / right Joy-Con 2 pads, HID right Joy-Cons (`g_jc1_pads`), and USB Xbox pads (`g_gippads`). A raw HID pad (`pad_hid_mac.h`) and a lone left Joy-Con cannot answer. `pads_changed` clears a disconnecting `GCController`'s handler first (so `hq_buttons` and `pads_reread` ignore it even if macOS still lists it), and `pads_changed`, `gippad_detach`, `s2pad_detach`, and `jc1pad_detach` run `hq_poll` after slot cleanup (alongside `gippad_attach` and `s2pad_read` on pair teardown). When no answering controller remains, `hq_unanswered` (`home_quit.h`) cancels `HQ_PROMPT` / `HQ_SETTLE`, hides the prompt and restores focus when it was open, and calls `pads_reread`.
+- **Check:** `t_home_quit` (`dm/host/tests`) covers the rules: another controller left, none left, gone with the closing B down, back again.
+- **Found on:** reading the code; no game or controller run.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.
@@ -1460,6 +1536,22 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** general: `front_text_input` (`front.h`) now takes `min_chars` explicitly alongside `max_chars` (removing `g_swkbd_min_chars`), and the iOS box (`front_ios.m`) keeps OK disabled while its text is shorter, from the initial text on and after every edit, counted in UTF-16 units as on the Mac, and says how many characters are needed when it is more than one. Return in the field does nothing until then: with OK only disabled UIKit runs Cancel for it, and with OK as the alert's `preferredAction` it runs OK although it is disabled (iOS 27.2 Simulator), so the field's delegate refuses it (`textFieldShouldReturn:`). Cancel always works. A keyboard without a minimum, the inline keyboard's box included, passes `min_chars = 0` and is unchanged. The maximum length is cut from the returned text for both front ends (`swkbd_show`).
 - **Found on:** reading the code (PR #4519); no game was run.
 - **Check:** `t_swkbd` (forwarding `minlen`, clamping negative values, inline keyboard passing 0) and the four `testSoftwareKeyboard…` cases on the minimum length in the [Duo harness](../../dm/ios/tests/duo/README.md) (`KeepsOKDisabledUntilTheTextIsLongEnough`, `ReturnKeyNeedsTheMinimumLength`, `CountsTheInitialTextInUTF16Units`, `CancelAndNoMinimumLength`), which run `swkbd_show` and `front_text_input` together.
+
+### Accented and Japanese texts were garbled in the software keyboard's box
+
+- **Symptom:** the explanation in the software keyboard's box (the game's subtitle and guide text) shows `Spieler hinzuf√ºgen` for "Spieler hinzufügen", on the Mac and on iOS, while the box's title and text field are right. The same in the Mac's controller prompt with a front end's texts (`DM_CTRL_PROMPT_TEXT`), and for display names in the log line `DM_SCREEN=… names no screen (available: …)`.
+- **Cause:** these texts were put together with `%s` in an `NSString` format, which reads a C string in the system encoding (Mac OS Roman), not in UTF-8. ASCII texts are the same in both.
+- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
+- **Found on:** reading the code; no game was run.
+- **Check:** `t_user_select_mac` (`front_text_lines`).
+
+### A text cut inside an emoji ended the game at the software keyboard
+
+- **Symptom:** on the Mac the game ends as the software keyboard opens, with `Terminating app due to uncaught exception` and `Invalid parameter not satisfying: aString != nil` (the initial text) or `initWithString:: nil value` (the title). On iOS that text is missing from the box.
+- **Cause:** a character outside the basic plane is two UTF-16 units, and a game that cuts its text to a number of units can keep only the first. `swkbd_u16_to_u8` (`hle_swkbd.c`) encoded that half as three bytes of its own, which is not UTF-8, so the front end's `NSString` was nil, and AppKit raises on a nil title or field text.
+- **Fix:** general: half a pair becomes U+FFFD, and the rest of the text stays. Whole pairs are unchanged.
+- **Found on:** reading the code; no game was run.
+- **Check:** `t_swkbd` (title, subtitle, guide and initial text).
 
 ### The software keyboard reads the SDK's work buffer
 
@@ -2427,6 +2519,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Cause:** the frame pacing measured a frame period of 0 (`main+0x5926a8`: the clock difference between two frames). The host freezes the guest clock in the background but its threads went on, so two frames read the same time.
 - **Fix:** guest reads of the system counter (the `cntpct` gate, `svc GetSystemTick`) now wait while the app is in the background (`hle_os.c` `guest_clock_read_wait`); host work and the keyboard freeze ([The software keyboard blocks only its caller](#the-software-keyboard-blocks-only-its-caller)) keep the frozen clock.
 - **Found on:** [Super Mario Galaxy 2](../../dm/games/0100FD8022DAA000/README.md) (one of two causes; the other is [Focus handling mode decides whether focus changes are notified](#focus-handling-mode-decides-whether-focus-changes-are-notified)).
+
+### A 32-bit game runs on while it is suspended
+
+- **Symptom:** a 32-bit game in the background, behind an applet that suspends it, or in the Mac's focus pause keeps its threads busy, and its frame pacing measures frame times of 0. On its return it may freeze, as a 64-bit game did ([Guest clock reads wait while the app is in the background](#guest-clock-reads-wait-while-the-app-is-in-the-background)).
+- **Cause:** the host suspends a game by freezing its clock and holding its threads at their next counter read or system call. Both waits are in the 64-bit gate (`gate_dispatch`, `hle.c`). Translated 32-bit code enters through `arm32_read_cntpct` and `arm32_svc_dispatch`, which had neither: the clock stopped and the threads ran on. Only `GetSystemTick` as a system call waited, in `svc_dispatch`.
+- **Fix:** general (`hle_arm32.c`): the 32-bit counter read waits (`guest_clock_wait`), and a system call waits before it returns to the game (`guest_applet_wait`), each for the same reasons as in the 64-bit gate. Its counter reads are still not counted in `dm_clock_reads`, so the clock waits' prediction ([Clock waits sleep to their predicted end](threads.md#clock-waits-sleep-to-their-predicted-end)) stays off for a 32-bit game.
+- **Check:** `t_arm32_memory` ("the game suspended"): a counter read, `SleepThread` and an IPC request under each of the five reasons, a thread in host work, and a frame loop that goes to the background for 0.2 s. Before, nothing was held, and about 70 of its 100 frames measured 0.
+- **Found on:** reading the code; no game was run and no report is known.
 
 ### Cryptographically random bytes
 
