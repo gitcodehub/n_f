@@ -880,9 +880,9 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 ### LZMA-compressed shaders in Alchemy IGA archives
 
 - **Symptom:** the shader split finds only the executable's shaders and the boot captures. The game reports `[RED] shader … is not in the shader map`, and the RomFS contains `IGA\x1a` archives.
-- **Cause:** Alchemy's v13 name table pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
-- **Fix:** `iga.py` indexes the v13 archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
-- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders).
+- **Cause:** Alchemy's name table (IGA versions 12 and 13, one layout) pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
+- **Fix:** `iga.py` indexes the archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
+- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders) (version 13), [Crash Bandicoot N. Sane Trilogy 1.0.0](../../dm/games/0100D1B006744000/README.md#shaders) (version 12).
 
 ### CRI CPK archives with the table of contents at the end
 
@@ -3184,6 +3184,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** bit 91 makes a constant operand bindless: `cx[UR][offset]` reads a word of the buffer whose 64-bit GPU address is in the uniform register pair UR, UR + 1 (ALU forms: UR at bits 32–37, offset at 38–54; ULDC: UR at 24–29; 0x582 LDC adds Rb at 64–71). The address is a plain GPU address, not a handle: decoding it as one read through wrong pools and page-faulted the GPU.
 - **Fix:** `ABindlessConstant` reads it as a global load at UR + offset, through the memory pool table the shader walks for raw global memory (`gmem_map`) (`AUldc`, `ALdcBindless`, `AGet`). Chain change.
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md): RE Engine's materials read their constants this way; its 0x36d (TXD with the handle leading the first block) and the plain form of [0x80d](#a-guard-band-cull-in-every-vertex-shader-0x80d) came up in the same shaders.
+
+### Bindless ULDC.64 overwrites its own handle
+
+- **Symptom:** The first texture in a pair appears, but the second samples a fallback texture. A shader using the same buffer for both words may acquire an extra raw memory binding.
+- **Cause:** Ampere permits the destination of `ULDC.64 URd, cx[URa][offset]` to overlap the buffer handle in `URa:URa+1`. `AUldc` wrote the first result to `URd` before `ABindlessConstant` computed the address at `offset + 4`. When `URd` was either half of the handle, the second address included the first result.
+- **Fix:** Emit both loads before writing either uniform register. Keep the single-word and subword paths and discard writes to the uniform zero register.
+- **Found on:** [Resident Evil 4](../../dm/games/0400569027BF4000/README.md#shaders).
 
 ### A handle pair ORed sampler word first
 
