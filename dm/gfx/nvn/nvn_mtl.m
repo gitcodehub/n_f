@@ -3991,7 +3991,7 @@ uint64_t mtl_cut_count(void);
 // A render pass line also gives what it loaded and stored of its attachments (KB, the bandwidth ledger's view: DontCare stores are not counted) and the Metal pixel formats of
 // colour attachment 0 and of the depth / stencil attachment (0: none)
 enum { GP_MAX = 4096, GP_ENC_CHUNK = GP_MAX / 2, GP_HEAPS = 8, GP_ENC_MAX = GP_HEAPS * GP_ENC_CHUNK, GP_SLOTS = 4 };   // each heap holds GP_MAX timestamps (GP_ENC_CHUNK encoders); GP_HEAPS chains up to 16,384 encoders per frame; GP_SLOTS rotates heaps so every:1 profiles consecutive frames from encoder 0
-typedef struct { char kind; uint16_t w, h; uint8_t nc, depth, loads; uint32_t draws, seg; uint64_t pass; uint32_t ld_kb, st_kb; uint16_t cfmt, dfmt; } gp_lab;   // seg: the command buffer (segment) of the submission it is in
+typedef struct { char kind; uint16_t w, h; uint8_t nc, depth, loads; uint32_t draws, seg; uint64_t pass; uint32_t ld_kb, st_kb; uint16_t cfmt, dfmt; uint64_t cpu_begin, cpu_end; } gp_lab;   // seg: the command buffer (segment) of the submission it is in
 typedef struct { id<MTL4CounterHeap> heaps[GP_HEAPS]; int heaps_used; _Atomic int busy; } gp_slot;   // busy: a completion report has not finished reading this slot's heaps yet
 static gp_slot g_gp_slots[GP_SLOTS]; static int g_gp_slot = -1, g_gp_last_slot = -1;
 static gp_lab *g_gp_lab; static int g_gp_lab_cap;
@@ -4064,7 +4064,7 @@ static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right 
         if (!nl) { g_gp_dropped++; return; }
         g_gp_lab = nl; g_gp_lab_cap = ncap;
     }
-    gp_lab l = {kind, 0, 0, 0, 0, 0, kind == 'R' ? (uint32_t)g_stat_draw : g_gp_copies, g_seg, g_stat_pass, 0, 0, 0, 0}; if (kind != 'R') { l.w = (uint16_t)g_gp_disp; l.h = (uint16_t)g_gp_ubd; }
+    gp_lab l = {kind, 0, 0, 0, 0, 0, kind == 'R' ? (uint32_t)g_stat_draw : g_gp_copies, g_seg, g_stat_pass, 0, 0, 0, 0, commit_now(), 0}; if (kind != 'R') { l.w = (uint16_t)g_gp_disp; l.h = (uint16_t)g_gp_ubd; }
     if (d) { for (int i = 0; i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i]; if (!c.texture) continue;
             if (!l.nc) l.cfmt = (uint16_t)c.texture.pixelFormat; l.nc++; l.w = (uint16_t)MAX(c.texture.width >> c.level, 1); l.h = (uint16_t)MAX(c.texture.height >> c.level, 1); l.loads += c.loadAction == MTLLoadActionLoad; }
         MTLRenderPassDepthAttachmentDescriptor *z = d.depthAttachment;
@@ -4077,7 +4077,7 @@ static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right 
 }
 static void gp_end(id e) {   // right before that encoder ends
     if (g_gp_cur < 0 || (__bridge const void *)e != g_gp_e || g_gp_slot < 0) return;   // another queue's encoder: the open pass keeps its label and gets its end stamp from its own end
-    int k = g_gp_cur; g_gp_cur = -1; g_gp_e = NULL;
+    int k = g_gp_cur; g_gp_cur = -1; g_gp_e = NULL; g_gp_lab[k].cpu_end = commit_now();
     int hi = k / GP_ENC_CHUNK, lo = k % GP_ENC_CHUNK;
     id<MTL4CounterHeap> heap = g_gp_slots[g_gp_slot].heaps[hi];
     if (g_gp_lab[k].kind == 'R') { g_gp_lab[k].ld_kb = (uint32_t)((g_bw_load - g_gp_bw_l0) >> 10); g_gp_lab[k].st_kb = (uint32_t)((g_bw_store - g_gp_bw_s0) >> 10); }   // since the previous pass end (rp_end); sd_finish has set the stores
@@ -4109,9 +4109,12 @@ static void gp_report(int slot, int heaps_used, int n, int dropped, gp_lab *lab,
     uint64_t base = n && t[0] ? t[0] : t0;
     for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (!a || !b || b < a) continue;
         double us = (b - a) * tick_ns / 1e3, rel_us = (double)(int64_t)(a - base) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
+        // Separate origins: CPU timestamps are submit-thread wall time relative to the first encoder opening (-1.0 when cpu_end is missing).
+        double cpu_start = (double)(int64_t)(l->cpu_begin - lab[0].cpu_begin) / 1e3;
+        double cpu_us = l->cpu_end ? (double)(int64_t)(l->cpu_end - l->cpu_begin) / 1e3 : -1.0;
         if (l->kind == 'R') { np++; ld += l->ld_kb; st += l->st_kb;
-            MLOG("[gpuprof] F%llu %4d %8.1f us render pass %llu %ux%u colors %u depth %u loads %u draws %u start %+.1f seg %u load %u KB store %u KB fmt %u/%u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, l->w, l->h, l->nc, l->depth, l->loads, l->draws, rel_us, l->seg, l->ld_kb, l->st_kb, l->cfmt, l->dfmt); }
-        else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, rel_us, l->seg, l->draws, l->h, l->w); }
+            MLOG("[gpuprof] F%llu %4d %8.1f us render pass %llu %ux%u colors %u depth %u loads %u draws %u start %+.1f seg %u load %u KB store %u KB fmt %u/%u cpu start %+.1f duration %.1f us", (unsigned long long)frame, i, us, (unsigned long long)l->pass, l->w, l->h, l->nc, l->depth, l->loads, l->draws, rel_us, l->seg, l->ld_kb, l->st_kb, l->cfmt, l->dfmt, cpu_start, cpu_us); }
+        else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u cpu start %+.1f duration %.1f us", (unsigned long long)frame, i, us, (unsigned long long)l->pass, rel_us, l->seg, l->draws, l->h, l->w, cpu_start, cpu_us); }
     char extra[96] = ""; size_t eo = 0;
     if (dropped) eo += (size_t)snprintf(extra + eo, sizeof extra - eo, ", %d encoders dropped", dropped);
     if (missing) eo += (size_t)snprintf(extra + eo, sizeof extra - eo, ", %d without timestamps", missing);
@@ -20335,7 +20338,6 @@ static int pso4_on(void) {
             MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
             int trace = [m supportsDestination:MTLCaptureDestinationGPUTraceDocument], tools = [m supportsDestination:MTLCaptureDestinationDeveloperTools];
             if (trace || tools) { v = 0; MLOG("render pipelines through the MTLDevice: Metal may capture GPU frames in this run (%s)", tools ? "Xcode" : TARGET_OS_IPHONE ? "MetalCaptureEnabled" : "MTL_CAPTURE_ENABLED"); }
-            else MLOG("render pipelines from Metal 4 bases and the pipeline archive (Metal cannot capture GPU frames in this run)");
         }
     }
     return v;
@@ -21249,7 +21251,7 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
         bytes += n; files++;
     }
     uint64_t free, largest;
-    if (!arch_vm_room(&free, &largest)) { MLOG("archive admission: address-space bounds unavailable: pipelines through the MTLDevice, no archives, prebuild or captures"); return 0; }
+    if (!arch_vm_room(&free, &largest)) { MLOG("archive admission: cannot read the address-space map: pipelines through the MTLDevice, no archives, prebuild or captures"); return 0; }
     // Leave 2 GiB for growth after this early reading: the #2444 BotW Mac census held about 1.8 GiB in Metal shader caches, shared GPU buffers, malloc and stacks beside
     // the guest and archives. This is a conservative host policy, not a measured phone requirement. Requiring the entire set plus that reserve in one gap also bounds the
     // simultaneous opens without assuming that fragmented free space can fit their mappings. Even an empty cache must leave room for the compiler and its later captures.
@@ -22140,7 +22142,11 @@ static void arch_warm_drain(void) {
     if (g_arch_warm_bg_q) dispatch_sync(g_arch_warm_bg_q, ^{});
 }
 static void pso4_init_once(void) {
-        if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
+        if (!pso4_on()) return;
+        if (![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+            MLOG("render pipelines through the MTLDevice: device does not support the Metal 4 compiler");
+            return;
+        }
         const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
         g_arch_dir = e && !strcmp(e, "off") ? nil : e && *e ? @(e) : user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
         ArchPlan *plan = arch_plan(g_arch_dir);
@@ -22235,15 +22241,17 @@ static void pso4_init_once(void) {
         g_arch4 = arch; g_arch4p = archp;
         NSError *ce = nil; g_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&ce];
         if (g_comp4) g_arch_warm_comp = g_comp4;
-        if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String);
+        if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String ?: "no error reported");
         else if (g_arch_dir) {
             g_ep = ep_new();
             atomic_store(&g_ep_t0, bp_now());
             if (g_ep) {
                 atexit(arch_at_exit);   // what is not written yet, written at quit (mtl_arch_save)
                 atomic_store(&g_arch_cap, 1);
-            } else MLOG("[RED] pipeline archive: Metal made no pipeline serializer: nothing is captured into %s", g_arch_dir.UTF8String);
+            } else MLOG("[RED] pipeline archive: could not initialize capture into %s", g_arch_dir.UTF8String);
         }
+        if (g_comp4) MLOG("Metal 4 render pipeline compiler selected (pipeline archive captures %s, Metal cannot capture GPU frames in this run)",
+                          g_arch_cap ? "enabled" : "disabled");
         // Start warming verified bundled pair/compute archives off the submit thread while arch_open's pages are hot (#4007).
         if (g_comp4 && !g_pre_tool) arch_warm_bg_all(1);
 }
@@ -37278,7 +37286,7 @@ static __attribute__((noinline, cold)) void draw_indlog_cold(uint64_t ia, const 
 static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di, int prim, MTLScissorRect sc, NSUInteger tw, NSUInteger th) {
     if (!dw && !di) return;
     static uint64_t last_pass = ~0ull; static int all = -1; if (all < 0) all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
-    if (all || g_kd_force) PD("d %llu bv=%d bi=%d first=%d vs=%s fs=%s vc=%d inst=%d blend=%#x b0=%#llx dt=%d dw=%d df=%d cull=%d st=%d sf=%d,%d sop=%d,%d,%d/%d,%d,%d smask=%#x,%#x/%#x,%#x sref=%#x,%#x ib=%#llx it=%d cmask=%#x b1=%#llx b2=%#llx b3=%#llx po=%d/%g,%g,%g dc=%d", g_stat_pass, di ? di->base_vertex : 0, di ? di->base_instance : 0, dw ? dw->first : 0, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-",
+    if (all || g_kd_force) PD("d %llu bv=%d bi=%d first=%d vs=%s fs=%s vc=%d inst=%d blend=%#x b0=%#llx dt=%d dw=%d df=%d cull=%d st=%d sf=%d,%d sop=%d,%d,%d/%d,%d,%d smask=%#x,%#x/%#x,%#x sref=%#x,%#x ib=%#llx it=%d cmask=%#x b1=%#llx b2=%#llx b3=%#llx po=%d/%g,%g,%g dc=%d", g_stat_pass, di ? di->base_vertex : 0, dw ? dw->base_instance : di->base_instance, dw ? dw->first : 0, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-",
                 dw ? dw->count : di->count, dw ? dw->instances : di->instances, S.color.blend_en, (unsigned long long)*(uint64_t *)&S.blend[0], (int)S.ds.dt, (int)S.ds.dw, (int)S.ds.df, (int)S.poly.cull,
                 (int)S.ds.st, (int)S.ds.sf_f, (int)S.ds.sf_b, (int)S.ds.fail_f, (int)S.ds.zfail_f, (int)S.ds.zpass_f,
                 (int)S.ds.fail_b, (int)S.ds.zfail_b, (int)S.ds.zpass_b, S.st_vmask[0], S.st_vmask[1], S.st_wmask[0], S.st_wmask[1], S.st_ref[0], S.st_ref[1],
