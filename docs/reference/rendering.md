@@ -739,6 +739,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pfv`: an `R32_UI` view of an `RGB9E5F` texture (made with the usage) and of an `RG16F` one (upgraded) is attached as `R32Uint` and stores a uint draw's bits, and a texture ID registered before the pass samples the new texture and those bits after it; an `RGBA16F` texture is left as it was; two serials over one texture in two slots both end on the upgraded texture; a refused pair or texture is not upgraded again; the prediction gives `R32Uint` before the upgrade. In the game, from a new save with `DM_KEYS="20:A*60/3"` and a screenshot every 4 frames from 1800 to 2800: before, 21 of the 27 screenshots taken while the packing shader ran (`DM_NVN_KEYDUMP=401877446d25d079`) were 12-59 % pure red; after, none of 30.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (Switch 2, `04008E001F098000`, v65536).
 
+### Partial write mask on an `RGB9E5Float` render target
+
+- **Symptom:** Metal aborts (`SIGABRT`, exit `-6`) during pipeline prebuild or draw/clear pipeline creation with `validateWithDevice:5044: failed assertion 'Render Pipeline Descriptor Validation: writeMask(0x8) is not MTLColorWriteMaskAll or MTLColorWriteMaskNone or MTLColorWriteMaskUnspecialized for render target 0; however, the pixelformat MTLPixelFormatRGB9E5Float for this render target requires MTLColorWriteMaskAll or MTLColorWriteMaskNone or MTLColorWriteMaskUnspecialized.'`
+- **Cause:** `MTLPixelFormatRGB9E5Float` stores R, G, and B with a single shared 5-bit exponent and no alpha channel. Metal's validator aborts on both `MTLDevice` and `MTL4Compiler` (even without the API validation layer) for every partial `writeMask` `0x1..0xe`, including `Red | Green | Blue` (`0xe`). `pso_desc` masked `chmask` by `fs->rf.omap` (turning a stale pre-`rt_view_upgrade` prewarm row of `401877446d25d079_b` with `cfmt[0] = 93` and `omap = 0x1` into `writeMask = 0x8`, exposed once whole Metal 4 pipeline compilation enabled concrete colour state in `pso_prebuild`), `clear_tex_tri` / `clr_pso` masked `c->mask` by `mtl_pf_chmask(RGB9E5Float) == 0x7` (producing `0xe`), and `DrawTexture` and Vulkan `write_mask` forwarded partial channel masks verbatim.
+- **Fix:** `mtl_color_write_mask` (`nvn_mtl.m`, used by `pso_desc`, `DrawTexture`, and `clr_pso`) and `write_mask` (`hle_vk.m`) map `MTLPixelFormatRGB9E5Float` channel masks with `(m & 0x7) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone` — exact for `0x0`, `0x8`, `0x7`, and `0xf`, and satisfying Metal's whole-mask requirement on partial RGB masks.
+- **Check:** `check_t_omap_mask` (`RGB9E5Float` with `omap` `0x1`, `0x7`, `0xf` and `chmask` `0x8`, `0x0` on both `MTLDevice` and Metal 4 whole paths) and `check_t_clear_tex` (partial-region 2D `RGB9E5Float` triangle clear).
+- **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) ([issue #4715](https://github.com/seedds/nxnative/issues/4715)).
+
 ### Textures of an sRGB / linear pair over the same storage
 
 - **Symptom:** a movie (or another picture the game converts each frame) does not show: the screen keeps the last 3D frame while the decoder delivers every picture. A pass dump shows a pass writing one serial and the composite sampling another serial of the same size, the two Metal formats `RGBA8Unorm` (70) and `RGBA8Unorm_sRGB` (71).
@@ -1422,7 +1430,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** NVN render passes have no explicit load action, so `rp_begin_ex_` defaulted every uncleared bound attachment to `MTLLoadActionLoad`. Two common cases wasted Apple GPU tile-load bandwidth: (1) a depth/stencil or colour attachment bound alongside another target is never tested or written by any draw in the pass (e.g. a post-processing pass leaving the scene depth target bound with depth/stencil test disabled); (2) a post-processing or deferred-lighting pass's first draw is a single opaque fullscreen triangle generated from `gl_VertexIndex` that overwrites every pixel and channel of a colour attachment. Separately, `draw_body` opened the render pass and landed waiting clears before checking whether the program even had a vertex shader.
 - **Fix:** general (`dm/gfx/nvn/nvn_mtl.m`, `dm/gfx/tools/dmsh_reflect.py`, `dm/gfx/nvn/nvn_refl.h`, `dm/gfx/nvn/nvn_refl.m`, chain `67e9d44ed5a0`).
   - `draw_body` skips draws with no vertex shader (when not using mesh/geometry/polygon/wide-line/raster-discard paths) before calling `lc_take` or `rp_begin_ex(0)`.
-  - `pass_unused_load_mask` looks ahead across the pass (up to 128 ops / 32 draws) and switches any attachment proven neither read nor written in the pass from `MTLLoadActionLoad` to `MTLLoadActionDontCare` while keeping `g_sd[k].load = 1` so `sd_finish` pairs it with `MTLStoreActionDontCare` (DRAM untouched, PSO formats unchanged). `fbd_pass_begin` invalidates depth feedback snapshots only on `MTLLoadActionClear`, not `DontCare`.
+  - `pass_unused_load_mask` looks ahead across the pass (up to 2,048 ops / 256 draws, stopping as soon as all loaded attachments are used) and switches any attachment proven neither read nor written in the pass from `MTLLoadActionLoad` to `MTLLoadActionDontCare` while keeping `g_sd[k].load = 1` so `sd_finish` pairs it with `MTLStoreActionDontCare` (DRAM untouched, PSO formats unchanged). `fbd_pass_begin` invalidates depth feedback snapshots only on `MTLLoadActionClear`, not `DontCare`.
   - `fullscreen_tri` in `dmsh_reflect.py` symbolically evaluates straight-line `gl_VertexIndex` vertex shaders to detect deterministic 3-vertex fullscreen triangles covering `[-1, 1]^2` (`fs_tri` bitmask in shader reflection: proven, CCW winding, clip-Z inside `[0, 1]` for GL and `main0_z`). `pass_first_draw_cover_mask` switches a colour attachment's load action to `DontCare` when the first draw is a 3-vertex non-instanced triangle draw using a proven `fs_tri` shader with `baseVertex == 0`, full viewport/scissor, no face culling against its winding, no depth/stencil test or depth clip failure, no blending, full channel write mask, no `discard`/`kill`, and no same-pass feedback or framebuffer-fetch read.
 - **Check:** `test_dmsh_reflect.py` (`test_fullscreen_tri_detects_vertex_id_and_rejects_unsafe_cases`, 39 checks) and `t_unwritten_store` (62 checks, GPU readback verifying unread attachments preserve DRAM under `DontCare`/`DontCare`, opaque fullscreen-triangle first draws take `DontCare`, and blended/scissored/culled draws keep `Load`).
 - **Found on:** [STREET FIGHTER 6](../../dm/games/040078001CCF6000/README.md#found-on-this-game) (Fighting Ground 1080p: `@rt_load_mb` p50 `431.25 → 182.26 MB/frame`, −57.7%; `@pass_full_rw` `68 → 20`, −70.6%; `@passes` `86 → 82`); also reduced `@rt_load_mb` on [Fast Fusion](../../dm/games/040041E0212AE000/README.md) (`384.1 → 369.9 MB`) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (`337.7 → 313.8 MB`).
@@ -2870,6 +2878,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Cost and limits:** a direct draw without indices costs nothing beyond the draw. Direct indexed fans use one compute pass per stretch of a render pass with fans (one thread per triangle or a serial scan with restart). Indirect fans split the pass and wait for the encoded prefix once per indirect command. Games without fan pipelines skip the scan.
 - **Found on:** [KINGDOM HEARTS II FINAL MIX](../../dm/games/010090C022978003/README.md)'s Gummi missions, [issue #1026](https://github.com/seedds/nxnative/issues/1026).
 
+### Consecutive Vulkan render passes on the same attachments
+
+- **Symptom:** a Vulkan game slows down in effect-heavy scenes while its draw count hardly rises; the GPU time grows with the number of render passes, up to hundreds a frame.
+- **Cause:** the game draws each effect as a render pass of its own, one draw on the full-screen multisampled colour and depth, both loaded and stored. Each pass had a Metal render encoder of its own, so a tile GPU loaded and stored both targets for every effect.
+- **Fix:** `join_rp` in `dm/gfx/vk/hle_vk.m` draws a pass in the encoder of the pass before when both have the same attachments (the same level and layer of the same images), the second clears and resolves nothing, and only commands that set state stand between them. The encoder ends with the last pass's store actions. Any other command ends it first. A draw that samples one of the targets splits it, so it reads what the earlier passes drew. A pass whose shaders can write buffers or images neither joins an earlier encoder nor is held for a later one, because Metal orders those writes between encoders only. So does a pass that ends inside an occlusion query. `DM_VK_PASS_JOIN=0` turns it off. `t_vk_pass_join` checks the pixels and the encoder count of each case with both settings.
+- **Cost and limits:** 200 such passes at 1920x1080 with four samples take 1 encoder instead of 200, and 0.1 to 0.3 ms of GPU time instead of 10 ms or more, on an M2 Max. A pass with a storage buffer counts as writing it, also when its shader only reads. Passes begun with `vkCmdBeginRendering` do not join, and each indexed triangle fan in a joined pass splits it.
+- **Found on:** [KINGDOM HEARTS II FINAL MIX](../../dm/games/010090C022978003/README.md)'s battles, [issue #1026](https://github.com/seedds/nxnative/issues/1026).
+
 ### Vulkan shaders generated at run time
 
 - **Symptom:** no SPIR-V file in the RomFS; SPIRV-Cross refuses a module with "Struct member does not have ArrayStride set".
@@ -3046,6 +3062,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - Some packed formats map to a Metal format with the components in another order: A1R5G5B5 → BGR5A1, R5G5B5A1 → A1BGR5, R4G4B4A4 → ABGR4.
 - Formats Metal does not have at all (R4G4, B4G4R4A4, B5G6R5, B5G5R5A1, A4R4G4B4, A4B4G4R4) get a wider texture. Linear CPU-written images unpack on the CPU before each submit (`conv_unpack` / `conv_sync`, small N64 textures); buffer ↔ image copies of optimal-tiled images unpack and pack on the GPU: [`VK_EXT_4444_formats` and the 4444 packs](#vk_ext_4444_formats-and-the-4444-packs).
 - **Found on:** [Super Mario 64 (Super Mario 3D All-Stars)](../../dm/games/010049900F546001/README.md).
+
+### Converted Vulkan image outlives its memory
+
+- **Symptom:** after a game freed memory, a small texture turns empty or into other data, `[RED] cannot create an MTLBuffer of … bytes` appears with an absurd size at each submit, or `conv_sync` crashes in a `vkQueueSubmit`.
+- **Cause:** a linear image of a [format Metal lacks](#packed-16-bit-and-8-bit-formats) is unpacked from its memory before every submit, also one that does not use the image. Vulkan lets a game free memory before it destroys the images bound to it, but the image kept only a pointer to the memory object, so the next submit read a freed one.
+- **Fix:** the image holds the memory's `MTLBuffer` itself (`cbuf`), as the texture of any other linear image does, and lets go of it in `vkDestroyImage`.
+- **Check:** `check_t_vk_conv_upload` (`test_memory_freed_first`): two images in one memory object, which is freed before new memory with other bytes and a submit. Under AddressSanitizer the read itself is reported.
+- **Found on:** reading the code; no game is known to show it. [Super Mario 64 (Super Mario 3D All-Stars)](../../dm/games/010049900F546001/README.md) uses such images; the order it frees them in was not looked at.
 
 ### `VK_EXT_4444_formats` and the 4444 packs
 
@@ -3343,6 +3367,23 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `glTexImage3D` routes through `tex3d_impl` and `tex_image` (`hle_gl.m`), storing each mip level (all layers of `GL_TEXTURE_2D_ARRAY` or all halving slices of `GL_TEXTURE_3D`, tracked by `level_t.d`) in `pend` until first use. `glTexSubImage3D` patches pending levels in place when `!t->made && !t->slevels` so level-by-level allocate-then-fill loops keep every mip level, and `tex_make` / `tex_image` upload every 3D slice at its matching `z` offset.
 - **Check:** `make -C dm/gfx/tests GAME=010024601BB16000 check_t_gl_imports` (`test_teximage3d_mipmaps`): multi-level 2D arrays, NULL allocation followed by `glTexSubImage3D` before the next mip level, multi-level 3D volumes, and immutable storage rejection.
 - **Found on:** [Tomb Raider IV-VI Remastered](../../dm/games/0100BC101C896000/README.md) 1.0.4 (Tomb Raider VI: The Angel of Darkness).
+
+### `glGenerateMipmap` empties the layers of a GL texture array
+
+- **Symptom:** after `glGenerateMipmap` on a 2D texture array given with one level, every layer but the first is empty, at every level. Or a texture keeps its old picture: `glTexImage3D`, `glCompressedTexImage3D`, `glTextureStorage2D` or `glTextureImage2DEXT` on it returns `GL_INVALID_OPERATION` after `glGenerateMipmap`. No red line.
+- **Cause:** a texture of one level is made again with its full chain, and level 0 is copied over. The copy took one slice (six for a cube), not the array's layers. To ask for the full chain it set `slevels`, the mark of `glTexStorage` storage, and left it set, so the texture counted as immutable from then on.
+- **Fix:** `tex_generate_mipmap` leaves 1-level immutable (`glTexStorage`) textures alone, copies every layer when remaking a mutable 1-level texture, and clears `slevels` once the texture is made.
+- **Check:** `t_gl_imports` (`test_mipmap_layers`, also with `--cpu`): an array, a cube and a volume, an array and a named texture given again after their mipmaps, and 1-level immutable storage.
+- **Found on:** reading the code; no game is known to hit it.
+
+### A GL cube map allocated empty keeps only its largest level
+
+- **Symptom:** a mipmapped cube map shimmers or looks too sharp in reflections: the texture has one level. The game allocates every level of every face with `glTexImage2D` without data first and fills them with `glTexSubImage2D` afterwards. No red line: an upload into a level the texture lacks is dropped.
+- **Cause:** `tex_image` counts a cube level as given once all six faces have it, and took the face's data as the sign. A level above 0 without data never counted, so the first `glTexSubImage2D` made the Metal texture with level 0 alone.
+- **Fix:** a face's level counts as given by its size, with or without data.
+- **Limitations:** a 2D texture or cube map whose level 0 is filled *before* its level 1 is allocated still keeps level 0 only, and says so (`[gl] [RED] texture level 1 given after the texture was made with 1 levels: ignored`). No game's log has shown that line. Arrays and volumes keep their levels in that order too ([Multi-level `glTexImage3D` textures](#multi-level-glteximage3d-textures)).
+- **Check:** `t_gl_imports` (`test_cube_levels`, also with `--cpu`): the level count and a texel of every level.
+- **Found on:** reading the code. FNA (FNA3D's OpenGL driver) and id Tech 4's BFG renderer make uncompressed cube maps in this order; no report names it.
 
 ### Extensions a GL renderer checks for, and its ARB names
 
@@ -4026,6 +4067,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `hle_gl.m` tracks `S.pack_buf` (bind, delete, context release, `GL_PIXEL_PACK_BUFFER_BINDING`), implements `glMapBuffer` and `glMapNamedBuffer` (mapped through `buf_map` with `b->write_use` GPU-write synchronization for read maps and `glGetBufferSubData` / `buf_subdata`), and extends `readpix_impl` with `MTLPixelFormatRGBA16Float` (`GL_HALF_FLOAT`) and `MTLPixelFormatRGBA32Float` (`GL_FLOAT`) plus direct async GPU blits into `S.pack_buf.obj->mb` when no CPU swizzle/decompression/stride conversion is needed (avoiding per-frame stalls on double-buffered async PBO readbacks). `cap_set` accepts `GL_LINE_SMOOTH` as a no-op (Metal has no separate smoothed-line rasterizer), and unsupported shader stages are rejected cleanly at compile time and tracked in `prog_t.other` so they neither corrupt `.frag` captures nor overwrite `p->fs`.
 - **Check:** `test_pixel_pack_pbo_and_unsupported_stage` in `t_gl_imports` (`make -C dm/gfx/tests GAME=<id> t_gl_imports`) verifies `RGBA16F` FBO `glReadPixels(..., GL_HALF_FLOAT, NULL)` into `GL_PIXEL_PACK_BUFFER`, synchronized `glMapBuffer(GL_READ_ONLY)`, `glGetBufferSubData`, error cases, unbind on delete, `GL_LINE_SMOOTH`, and `GL_GEOMETRY_SHADER` attachment/linking/detachment.
 - **Found on:** [Barony](../../dm/games/0100A4E00F670000/README.md) (4.3.2, OpenGL 3.2): HDR tone-mapping auto-exposure reads back the 1920 × 1080 `RGBA16F` framebuffer through double-buffered PBOs every 3D frame, and its startup splash `gear shader` attaches a `GL_GEOMETRY_SHADER`.
+
+### A GL pixel buffer copy and an upload after it run in the wrong order
+
+- **Symptom:** a texture that the game fills from the buffer it has just read the screen into (`glReadPixels` into a pixel buffer, then `glTexSubImage2D` or `glTexImage2D` from it) shows what the buffer held before: one copy late, or garbage the first time. Or `glGetTexImage` into a pixel buffer returns what a later upload wrote into the texture. No red line.
+- **Cause:** both reads are GPU copies in the frame being recorded. An upload reads its buffer with the CPU at once and did not look at `buf_t.write_use`, the serial of that copy, as `glMapBuffer` and `glGetBufferSubData` do. `glGetTexImage` did not set the texture's `use`, as every other copy does, so an upload after it was a CPU write that ran first.
+- **Fix:** `unpack_resolve` waits for the copy (`buf_wait_gpu`), only while one is still to come; `glGetTexImage` sets `use`.
+- **Check:** `t_gl_imports` (`test_pixel_buffer_order`, also with `--cpu`): four upload calls and `glGetTexImage`, each with and without a `glFinish` between, and that an upload from a buffer the frame only reads submits nothing.
+- **Found on:** reading the code; no game is known to hit it.
 
 ### OpenGL legacy GLSL version preprocessing, macro gl_FragColor and shadow2D lowering
 

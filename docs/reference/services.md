@@ -106,6 +106,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Xenoblade Chronicles X Switch 2 Edition](../../dm/games/0400453019AA8001/README.md) (mounts its own index 1 as `romo:`) and [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](../../dm/games/0100C2A01A730000/README.md) 1.1.3 (SDK 17.5.3; program 1 `main+0x18b5208` calls `MountRom("rom0", 0, ...)` and loads shaders from program 0's RomFS; [issue #3644](https://github.com/seedds/nxnative/issues/3644)).
 - **Check:** `dm/host/tests/t_fs.c` (index 0 and index 1 profiles, `DM_PROGRAMS` image and folder lookup, `romfs_programs/` precedence, and `[RED]` on missing index 0 from a non-zero program) and `dm/gfx/tests/t_shmap_warm.m` (primary ownership, folder and packed `.img` sibling libraries, lazy `c1_full.tsv`/`cb_extent.tsv` stamp checks).
 
+### A sibling program's shaders were not found in an app named outside ASCII
+
+- **Symptom:** in a multi-program Mac app or Mac run whose path has a letter outside ASCII (an app with a Korean name, `Pokémon.app`, or any folder above it), a program that takes shaders from another program of the application logs `[RED] shader … is not in the shader map` for each of them and their draws are missing, with no `sibling shader library (program …)` line. The other program's RomFS mounts, and the same app under an ASCII name finds the libraries.
+- **Cause:** `shmap_add_sibling_cb` (`nvn_mtl.m`) put the sibling's `DM_MSL_DIR` from `programs.tsv` into the library's path with `%s` in an `NSString` format, which reads a C string in the system encoding, not in UTF-8: Mac OS Roman on an English Mac, which garbles the letters, and Mac OS Korean on a Korean one, which drops the whole text. The path named no file, and the function returned without a word. The running program's own library and the RomFS lookup take the same bytes as UTF-8.
+- **Fix:** general: the path goes in as an `NSString` (`@()`). The two development defaults beside it had the same `%s` and got the same change (`exe_rel`, and the library folder without `DM_MSL_DIR`). A row whose library is not there now says so once at start: `sibling shader library (program 0): none at <path>`. An iPhone app was not affected, since its bundle is always `DmIOS.app`.
+- **Found on:** reading the code; no game was run. The app in [issue #3644](https://github.com/seedds/nxnative/issues/3644), which [the lookup above](#mounting-the-current-programs-romfs-by-index) was written for, has such a name.
+- **Check:** `dm/gfx/tests/t_shmap_warm.m` (a folder and a packed `.img` sibling library below an ASCII, a Korean and an accented app name, the last two with whole and with decomposed letters).
+
 ### SDK 4's `friends::GetBlockedUserList` without a `Uid`
 
 - **Symptom:** abort in `sm::Initialize` under `nn::friends::GetBlockedUserList` after the opening movie.
@@ -1021,6 +1029,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** live verification with a second physical ordinary raw HID gamepad alongside a TCC-denied keyboard-class gamepad on macOS without Input Monitoring is pending (confirmed on live macOS with non-keyboard HID devices and denied keyboard devices in the same manager, and in `t_pad_hid_mac` with synthetic gamepad elements). The Joy-Con and Pro Controller motion readers (`pad_jc1_mac.h`, `motion_pro_mac.h`) still use `IOHIDManagerOpen`; they match only specific controller VID/PIDs with no keyboard collection.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072), on an M1 Pro with macOS 27.2.1 ([PR #3386](https://github.com/seedds/nxnative/pull/3386)).
 
+### GameController paddles and touchpad clicks
+
+- **Symptom:** a controller tester sees a paddle or a touchpad click, but the player cannot assign it to a Switch button.
+- **Cause:** the Mac and iOS readers sampled only the standard buttons of an extended gamepad. The only extra sources in `DM_PAD_MAP` were Switch 2 GL and GR.
+- **Fix:** [the extra sources](../frontends.md#saved-choices) use the existing player's GameController callback. `dm_pad_extra_buttons` in `pad_apple.h` inspects only assigned sources on the current profile, skips ordinary/Home/Share aliases, keeps the first assigned name when two extra names alias the same button object, and adds assigned targets after the ordinary remap. No extra bit reaches the game. An unassigned paddle cannot join a player or switch rumble.
+- **Open:** physical controller verification (DualShock 4, DualSense, DualSense Edge, Xbox Elite) on Mac and iOS remains pending.
+- **Found on:** [NX2Apple issue 1086](https://github.com/LNPANDY/NX2Apple/issues/1086) ([PR #4705](https://github.com/seedds/nxnative/pull/4705)). Checked with synthetic profiles in `t_pad_apple`, parser and saved-choice tests and two players in `t_hid`. A controller or firmware that only mirrors an ordinary button supplies no separate input to map.
+
 ### Face buttons by position, not by an Xbox pad's letters
 
 - **Symptom:** with a controller lettered as an Xbox pad (an Xbox pad, a wired USB Xbox One / Xbox 360 pad, the Steam Controller, Steam's virtual pad), A and B act swapped, and X and Y: the button marked X does what the game shows for Y. In The Legend of Zelda: Ocarina of Time, X swung the sword instead of jumping and Y jumped.
@@ -1255,6 +1271,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** `haptics_apple.m` suspends vibration for two separate reasons: the app is inactive, or its audio session is interrupted. `AVAudioSessionInterruptionNotification` set the second on "began" and only its "ended" cleared it, but iOS does not send an "ended" for every "began" ([Apple](https://developer.apple.com/documentation/avfaudio/handling-audio-interruptions) on its iOS 27 replacement: it does not get "out of sync when the system can't deliver an end event"). The sound has [ended such an interruption](audio.md#interruptions-that-stop-remoteio-callbacks) when the app becomes active; the vibration did not.
 - **Fix:** general: becoming active clears both reasons, the rule the sound uses. An interruption that begins while the app is active still keeps vibration off until it ends or the app becomes active again, and an "ended" while the app is inactive still waits for the app.
 - **Check:** `testVibrationComesBackAfterAnInterruptionWithoutAnEnd` in the [Duo harness](../../dm/ios/tests/duo/README.md) runs the production sound and vibration observers through these orders and compares the two after each. The test posts the notifications itself. No device was used.
+- **Found on:** reading the code.
+
+### Mac: a controller goes on rumbling while the game window is minimized
+
+- **Symptom:** on the Mac, the game window is minimized during a rumble: picture and sound stop, the controller goes on vibrating until the window is back. The same with "Pause When Unfocused" when another window of the app is in front (the amiibo file chooser, for example).
+- **Cause:** a vibration value lasts until the game sends the next one. The window hold (`sync_hold`, `front_mac.m`) stops the game's graphics and sound, so a game that sends vibration from its frame loop can no longer end it. Vibration stopped only when the app became inactive. Another window of the app does not do that, and minimizing is not known to (not tried on a real desktop).
+- **Fix:** the hold also suspends vibration (`dm_haptics_apple_hold`), for a reason of its own (`DM_HAPTICS_HELD`): becoming active again does not end it while the window is still minimized, and the window's return does not end it while another app is in front. As after a focus loss, no old value is replayed; the game's next one plays.
+- **Check:** `t_haptics_apple` runs the hold, alone and together with the inactive app, on Core Haptics, the DualShock 4 and Pro Controller reports and a player's own sink. That `front_mac.m` makes the call was checked outside the tests, with posted window notifications. No controller was used.
 - **Found on:** reading the code.
 
 ### DualShock 4 rumble through its effects report
@@ -1558,7 +1582,7 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** the explanation in the software keyboard's box (the game's subtitle and guide text) shows `Spieler hinzuf√ºgen` for "Spieler hinzufügen", on the Mac and on iOS, while the box's title and text field are right. The same in the Mac's controller prompt with a front end's texts (`DM_CTRL_PROMPT_TEXT`), and for display names in the log line `DM_SCREEN=… names no screen (available: …)`.
 - **Cause:** these texts were put together with `%s` in an `NSString` format, which reads a C string in the system encoding (Mac OS Roman), not in UTF-8. ASCII texts are the same in both.
-- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
+- **Fix:** general: `front_text_lines` (`front_text_apple.h`), which both front ends use, and the log line take them in as `NSString`s. A game's, a front end's or the player's text, or [a path](#a-sibling-programs-shaders-were-not-found-in-an-app-named-outside-ascii), never goes into an `NSString` format with `%s`; `printf` and `LOG` are fine.
 - **Found on:** reading the code; no game was run.
 - **Check:** `t_user_select_mac` (`front_text_lines`).
 
@@ -2013,6 +2037,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Check:** `t_ldn` (ASan/UBSan and TSan) holds the station thread with a `SyncNetwork` just read while `Disconnect` stops it and while `Connect` gives up, then checks the state, `GetNetworkInfo`, the room's peers, the signals and that the next `Connect` joins.
 - **Found on:** reading the code; no game is known to show it.
 
+### Local wireless: a player who stops reading
+
+- **Symptom:** under `DM_NETWORK=lan`, one player's app is suspended, or stops for another reason, while its connection stays open. After some hundred changes of the host's data, most further changes reach the players who joined after it half a second late, or a second with two such players. Scans, joins and `DestroyNetwork` wait as long, and that player never leaves the room or frees its place.
+- **Cause:** the access point has one thread for everything. `ldn_send_tcp` waits up to 500 ms for room in a full socket, and `ldn_ap_broadcast_sync` ignored that it had failed: the station stayed accepted, without that `SyncNetwork`, and the later ones waited for it again (on a Mac's loopback, 100 updates took 40 s). Nothing else removes it: its connection is still open, and the 5 s limit is only for stations not yet accepted. It takes a full socket on both sides, about 900 updates of 580 bytes on a Mac's loopback.
+- **Fix:** when the send fails, `ldn_ap_broadcast_sync` ends the connection with `shutdown`. The next `poll` reports the hang-up, and `ldn_ap_drop_client` removes the node and tells the others, as for any lost connection. It is not called right there because it broadcasts too. The 500 ms stay, so a slow station that reads again in that time keeps its place. An app that comes back later reads what was sent before, then the end of the connection: state `Station`, disconnect reason 4, and it can join again. A `SyncNetwork` is never cut in half: Darwin's `SO_SNDLOWAT` is 2048, as large as the largest packet, so a non-blocking send takes all of it or nothing. A host whose data does not change sends nothing and so does not notice such a player.
+- **Check:** `t_ldn` (ASan/UBSan and TSan) lets one station read nothing until the host waits for it and then go on (it stays, with the newest data), and then stops two for good: both leave, the host waits once for each, the last station is told, the place is free, and the two find the room lost when they read again.
+- **Found on:** reading the code; no game is known to show it.
+
 ### Network mode: the game's sockets on the host's own
 
 - **Symptom:** with every socket served inside the process, a game's LAN mode finds no other console: `Socket` works, but nothing it sends leaves the Mac, and `nifm` reports no network, so a LAN menu stays empty or refuses to open.
@@ -2386,6 +2418,22 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `web_apple.m`'s injected script defines `window.close` to post `{k: 'end', r: 4}`, reusing `script:`'s existing `end` handler to close the page with exit reason 4 (no last URL). BioShock Remastered accepts nothing else: its loop reads the reason through `OfflineHtmlPageReturnValue::GetOfflineExitReason` and checks `cmp w0, #4` / `b.ne` back to the show at `main+0x999198` (reasons 0 to 3 and 5 were each re-shown, with the callback URL, the page's own URL and no URL at all).
 - **Check:** `t_web_apple` runs `web_apple.m`'s `SHIM` (`close()`, `window.close()`, duplicate `close()` and `nx.endApplet()`) through `DmWebBox`'s `script:` handler; `t_web_stack` checks exit reason 4 with no last URL through `ShowOfflineHtmlPage`; a standalone `WKWebView` check verified `close()` and `window.close()` end with reason 4 end-to-end. On BioShock Remastered (M1 Pro, [PR #3262](https://github.com/seedds/nxnative/pull/3262)), `DM_SAVE` pointing at an empty APFS folder accepts `termsofservice.html` and `privacypolicy.html` (both logging `the page ended: exit reason 4`), writes `FirstRun.nx` and reaches the title at 30 fps.
 - **Found on:** BioShock Remastered (`0100AD10102B2000`, [PR #3247](https://github.com/seedds/nxnative/pull/3247)) and BioShock 2 Remastered (`01002620102C6000`, [PR #3261](https://github.com/seedds/nxnative/pull/3261)), diagnosed by Stephen Schloesser in [PR #3262](https://github.com/seedds/nxnative/pull/3262); [BioShock Infinite: The Complete Edition](../../dm/games/0100D560102C8000/README.md) ships the same bare-`close()` `termsofservice.js` / `privacypolicy.js` pair.
+
+### An offline page that failed to load stayed over the game
+
+- **Symptom:** the log has `[RED] web: the page could not be shown (…); the stand-in answers` for a page that was already shown. The game goes on, but on the Mac its window takes no more clicks and on the iPhone and iPad touches beside the controls do nothing, until another page opens or the game is quit. Nothing is seen: a page that did not load is transparent.
+- **Cause:** `dm_web_failed` hands the session to the stand-in (`g_web_real` = 0), and `web_return` closed the view only of a page that is still real. So nobody closed it, and it kept its place over the game, its hold on touches (`front_web_touch`) and its 60 Hz input timer.
+- **Fix:** `dm_web_failed` closes the view as it gives the page up, shown or still hidden. The load error is the page's last report (`failed:` in `web_apple.m`), as each of its other ends is. The game still gets exit reason 0 for it; which reason a console gives is not known.
+- **Check:** `t_web_stack` (`failed_pages`: shown, hidden, after the end, started again, and the call that waits) and `t_web_apple` (one report). What WebKit reports as a load error was checked with a real `WKWebView` in a window that was not shown (macOS 26.6): a file type the host does not name (`.xhtml`, no extension; "Frame load interrupted") and `window.stop()` while loading; not a page whose script goes on to another page.
+- **Found on:** reading the code; no game is known to show it.
+
+### An offline page opened at an anchor was not found
+
+- **Symptom:** a page whose document path ends in an anchor (`help.htdocs/index.html#part2`) does not show: `[RED] web: the page asked for dmweb://doc/help.htdocs/index.html%23part2, which its document does not have`, then `the page could not be shown (Frame load interrupted)`, and the call returns at once with exit reason 0. With a query before the anchor the page shows, but its script finds `%23part2` at the end of the query and no anchor.
+- **Cause:** `hle_web.c` looks the file up without the query and the anchor, but `front_web_open` percent-encoded the `#`, which made the anchor a part of the file's name or of the query.
+- **Fix:** the `#` stays as it is in the page's URL, as the `?` does.
+- **Check:** `t_web_apple` (`document_paths`: `front_web_open`'s own URL, answered by the page's own scheme handler, with and without a query and an anchor); with a real `WKWebView` (macOS 26.6) the page loads, reads its `location.hash` and stands at the anchor.
+- **Found on:** reading the code; no game is known to open a page this way, and what a console does with such a path was not checked.
 
 ### Every undrawn extension code point is a ring
 
